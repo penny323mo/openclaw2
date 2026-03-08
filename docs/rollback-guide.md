@@ -7,7 +7,7 @@
 2. Check the latest documented phase:
    - open `docs/current-status.md`
 3. Check the current git ref:
-   - `git describe --tags --always`
+   - `git describe --tags --always --match 'v*'`
    - `git log --oneline --decorate -n 5`
 
 ## Identify A Stable Baseline

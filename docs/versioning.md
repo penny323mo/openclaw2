@@ -12,6 +12,7 @@
 
 - Keep `package.json` on the current beta version for the active phase.
 - Create a git tag at the end of each verified phase.
+- Inspect the current verified release tag with `git describe --tags --always --match 'v*'`.
 - Keep `docs/current-status.md` pointing at the latest handoff file.
 - Add a new `docs/handoff-phaseX.md` after each completed phase.
 - Record the phase summary in `docs/phase-log.md`.
