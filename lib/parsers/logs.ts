@@ -5,6 +5,7 @@ import { LOGS_DIR, OPENCLAW_LOGS_DIR } from "@/lib/store/constants";
 import type { EventLog, Severity } from "@/lib/types/openclaw";
 
 const MAX_LINES_PER_FILE = 600;
+const parsedFileCache = new Map<string, { signature: string; entries: EventLog[] }>();
 
 function parseSeverity(input: string | undefined, fallback: Severity = "info"): Severity {
   const value = (input ?? "").toLowerCase();
@@ -34,6 +35,15 @@ function safeReadLines(filePath: string) {
     .map((line) => line.trim())
     .filter(Boolean)
     .slice(-MAX_LINES_PER_FILE);
+}
+
+function getFileSignature(filePath: string) {
+  try {
+    const stat = fs.statSync(filePath);
+    return `${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    return "missing";
+  }
 }
 
 function makeId(filePath: string, seed: string) {
@@ -139,10 +149,18 @@ function readOpenClawFileLogs() {
   ];
 
   return files.flatMap((filePath) => {
+    const signature = getFileSignature(filePath);
+    const cached = parsedFileCache.get(filePath);
+    if (cached && cached.signature === signature) {
+      return cached.entries;
+    }
+
     const parser = filePath.endsWith(".jsonl") ? parseStructuredJsonLine : parsePlainTextLine;
-    return safeReadLines(filePath)
+    const entries = safeReadLines(filePath)
       .map((line, index) => parser(filePath, line, index))
       .filter((entry): entry is EventLog => Boolean(entry));
+    parsedFileCache.set(filePath, { signature, entries });
+    return entries;
   });
 }
 

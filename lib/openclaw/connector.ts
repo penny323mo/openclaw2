@@ -43,6 +43,8 @@ import type {
   FieldTruthMap,
   FilePreview,
   Incident,
+  IncidentNote,
+  IncidentNoteType,
   LogFilters,
   MemoryIndex,
   ModuleSnapshot,
@@ -57,6 +59,9 @@ import type {
   Runbook,
   Schedule,
   SearchResult,
+  Severity,
+  IncidentTimelineEvent,
+  IncidentTimelineEventType,
   SnapshotDiagnostics,
   SnapshotFieldTruth,
   SourceTruthModule,
@@ -160,6 +165,33 @@ type AuditWriteInput = {
   targetLabel?: string | null;
 };
 
+type IncidentWorkflowEventRow = {
+  id: string;
+  incident_id: string;
+  event_type: IncidentTimelineEventType;
+  actor: string | null;
+  title: string;
+  detail: string;
+  owner: string | null;
+  note_type: IncidentNoteType | null;
+  from_status: string | null;
+  to_status: string | null;
+  control_mode: ControlMode | null;
+  source: string;
+  severity: Severity | null;
+  related_target_type: string | null;
+  related_target_id: string | null;
+  created_at: string;
+};
+
+type IncidentWorkflowEntry = {
+  notes: IncidentNote[];
+  timeline: IncidentTimelineEvent[];
+  linkedActions: AuditLog[];
+  recoveryAttempts: RecoveryHistoryEntry[];
+  relevantLogs: EventLog[];
+};
+
 const database = () => getDb();
 const HOSTNAME = os.hostname();
 const ROLE_BY_AGENT: Record<string, string> = {
@@ -183,6 +215,7 @@ const CACHE_WINDOWS = {
   recoveryHistory: { staleAfterMs: 15_000, expireAfterMs: 120_000 },
   logs: { staleAfterMs: 10_000, expireAfterMs: 60_000 },
   incidents: { staleAfterMs: 20_000, expireAfterMs: 120_000 },
+  incidentWorkflow: { staleAfterMs: 20_000, expireAfterMs: 120_000 },
   memory: { staleAfterMs: 90_000, expireAfterMs: 10 * 60_000 },
   docs: { staleAfterMs: 90_000, expireAfterMs: 10 * 60_000 },
   team: { staleAfterMs: 60_000, expireAfterMs: 10 * 60_000 },
@@ -203,6 +236,7 @@ const CACHE_PREFIX = {
   recoveryHistory: "snapshot:recovery-history",
   logs: "snapshot:logs",
   incidents: "snapshot:incidents",
+  incidentWorkflow: "snapshot:incident-workflow",
   memory: "snapshot:memory",
   docs: "snapshot:docs",
   team: "snapshot:team",
@@ -218,6 +252,8 @@ const STALE_THRESHOLDS = {
   recovery: 60_000,
   actions: 60_000,
   logs: 30_000,
+  incidents: 60_000,
+  incidentWorkflow: 60_000,
   scheduler: 60_000,
   endpointProbes: 20_000,
   nativeDiscovery: 120_000,
@@ -240,6 +276,34 @@ function timestamp() {
   return new Date().toISOString();
 }
 
+function normalizeIncidentStatus(status: string | null | undefined): Incident["status"] {
+  if (status === "acknowledged" || status === "investigating" || status === "mitigated" || status === "resolved") {
+    return status;
+  }
+  if (status === "monitoring") {
+    return "investigating";
+  }
+  return "open";
+}
+
+function normalizeIncidentRecord(incident: Partial<Incident> & Pick<Incident, "id" | "title" | "type" | "severity" | "created_at">): Incident {
+  return {
+    id: incident.id,
+    title: incident.title,
+    type: incident.type,
+    severity: incident.severity,
+    status: normalizeIncidentStatus(incident.status),
+    related_agent: incident.related_agent ?? null,
+    related_task: incident.related_task ?? null,
+    owner: incident.owner ?? null,
+    acknowledged_at: incident.acknowledged_at ?? null,
+    acknowledged_by: incident.acknowledged_by ?? null,
+    created_at: incident.created_at,
+    resolved_at: incident.resolved_at ?? null,
+    updated_at: incident.updated_at ?? incident.resolved_at ?? incident.acknowledged_at ?? incident.created_at,
+  };
+}
+
 function invalidateOperationalSnapshots(prefixes: string[]) {
   invalidateCachedKeys([
     ...prefixes,
@@ -248,6 +312,7 @@ function invalidateOperationalSnapshots(prefixes: string[]) {
     CACHE_PREFIX.runbooks,
     CACHE_PREFIX.actionHistory,
     CACHE_PREFIX.recoveryHistory,
+    CACHE_PREFIX.incidentWorkflow,
     CACHE_PREFIX.report,
   ]);
 }
@@ -605,6 +670,51 @@ function writeRecoveryHistory(entry: Omit<RecoveryHistoryEntry, "id" | "timestam
       timestamp(),
     );
   invalidateOperationalSnapshots([CACHE_PREFIX.runbooks]);
+}
+
+function writeIncidentWorkflowEvent(input: Omit<IncidentWorkflowEventRow, "id" | "created_at"> & { createdAt?: string | null }) {
+  database()
+    .prepare(
+      `
+        INSERT INTO incident_workflow_event (
+          id,
+          incident_id,
+          event_type,
+          actor,
+          title,
+          detail,
+          owner,
+          note_type,
+          from_status,
+          to_status,
+          control_mode,
+          source,
+          severity,
+          related_target_type,
+          related_target_id,
+          created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `,
+    )
+    .run(
+      uid("incident-event"),
+      input.incident_id,
+      input.event_type,
+      input.actor ?? null,
+      input.title,
+      input.detail,
+      input.owner ?? null,
+      input.note_type ?? null,
+      input.from_status ?? null,
+      input.to_status ?? null,
+      input.control_mode ?? null,
+      input.source,
+      input.severity ?? null,
+      input.related_target_type ?? null,
+      input.related_target_id ?? null,
+      input.createdAt ?? timestamp(),
+    );
+  invalidateOperationalSnapshots([CACHE_PREFIX.incidents]);
 }
 
 function queryMany<T>(sql: string, params: SqlParams[] = []) {
@@ -1130,11 +1240,15 @@ function readRealIncidents() {
               : `${task.title} failed`,
         type: task.project_id ?? "runtime",
         severity,
-        status: task.status === "waiting_approval" ? "monitoring" : "open",
+        status: "open",
         related_agent: task.assigned_agent,
         related_task: task.id,
+        owner: null,
+        acknowledged_at: null,
+        acknowledged_by: null,
         created_at: task.updated_at,
         resolved_at: null,
+        updated_at: task.updated_at,
       });
     });
 
@@ -1151,36 +1265,60 @@ function readRealIncidents() {
       status: "open",
       related_agent: normalizeAgentRef(entry.agent, readRealAgents()),
       related_task: `signal-${shortHash(entry.id)}`,
+      owner: null,
+      acknowledged_at: null,
+      acknowledged_by: null,
       created_at: entry.timestamp,
       resolved_at: null,
+      updated_at: entry.timestamp,
     });
   });
 
-  const overrides = new Map(queryMany<Incident>("SELECT * FROM incident").map((incident) => [incident.id, incident]));
+  const overrides = new Map(
+    queryMany<Incident>("SELECT * FROM incident").map((incident) => {
+      const normalized = normalizeIncidentRecord(incident);
+      return [normalized.id, normalized] as const;
+    }),
+  );
   const merged = incidents.map((incident) => {
     const override = overrides.get(incident.id);
-    return override ? { ...incident, ...override } : incident;
+    return override ? normalizeIncidentRecord({ ...incident, ...override }) : normalizeIncidentRecord(incident);
   });
   const seen = new Set(merged.map((incident) => incident.id));
   queryMany<Incident>("SELECT * FROM incident")
     .filter((incident) => !seen.has(incident.id))
-    .forEach((incident) => merged.push(incident));
+    .forEach((incident) => merged.push(normalizeIncidentRecord(incident)));
 
   return merged
     .filter((incident, index, items) => items.findIndex((item) => item.id === incident.id) === index)
     .sort((a, b) => {
       const severityOrder = { critical: 0, high: 1, medium: 2, low: 3 } as const;
       const diff = severityOrder[a.severity] - severityOrder[b.severity];
-      return diff !== 0 ? diff : b.created_at.localeCompare(a.created_at);
+      return diff !== 0 ? diff : b.updated_at.localeCompare(a.updated_at);
     });
 }
 
 function upsertIncidentRecord(incident: Incident) {
+  const normalized = normalizeIncidentRecord(incident);
   database()
     .prepare(
       `
-        INSERT INTO incident (id, title, type, severity, status, related_agent, related_task, created_at, resolved_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO incident (
+          id,
+          title,
+          type,
+          severity,
+          status,
+          related_agent,
+          related_task,
+          owner,
+          acknowledged_at,
+          acknowledged_by,
+          created_at,
+          resolved_at,
+          updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title,
           type = excluded.type,
@@ -1188,27 +1326,35 @@ function upsertIncidentRecord(incident: Incident) {
           status = excluded.status,
           related_agent = excluded.related_agent,
           related_task = excluded.related_task,
+          owner = excluded.owner,
+          acknowledged_at = excluded.acknowledged_at,
+          acknowledged_by = excluded.acknowledged_by,
           created_at = excluded.created_at,
-          resolved_at = excluded.resolved_at
+          resolved_at = excluded.resolved_at,
+          updated_at = excluded.updated_at
       `,
     )
     .run(
-      incident.id,
-      incident.title,
-      incident.type,
-      incident.severity,
-      incident.status,
-      incident.related_agent,
-      incident.related_task,
-      incident.created_at,
-      incident.resolved_at,
+      normalized.id,
+      normalized.title,
+      normalized.type,
+      normalized.severity,
+      normalized.status,
+      normalized.related_agent,
+      normalized.related_task,
+      normalized.owner,
+      normalized.acknowledged_at,
+      normalized.acknowledged_by,
+      normalized.created_at,
+      normalized.resolved_at,
+      normalized.updated_at,
     );
 }
 
 function ensureIncidentRecord(id: string) {
   const existing = queryOne<Incident>("SELECT * FROM incident WHERE id = ?", [id]);
   if (existing) {
-    return existing;
+    return normalizeIncidentRecord(existing);
   }
   const derived = readRealIncidents().find((incident) => incident.id === id);
   if (!derived) {
@@ -2620,10 +2766,10 @@ async function computeIncidentsSnapshot(): Promise<ModuleSnapshot<Incident[]>> {
       authoritative: false,
       fallback: false,
       updateCadence: "On request",
-      updatedAt: latestTimestamp(data.flatMap((incident) => [incident.created_at, incident.resolved_at])),
+      updatedAt: latestTimestamp(data.flatMap((incident) => [incident.created_at, incident.updated_at, incident.resolved_at])),
       confidence: "derived",
       status: "integrated",
-      note: "Incidents are derived from task states and gateway/log failure signals, then can be overlaid by dashboard resolution state.",
+      note: "Incidents are derived from task states and gateway/log failure signals, then overlaid with workflow state, acknowledgement, and ownership in SQLite.",
     }),
     fieldTruth: makeSnapshotFieldTruth({
       byId: Object.fromEntries(
@@ -2631,7 +2777,9 @@ async function computeIncidentsSnapshot(): Promise<ModuleSnapshot<Incident[]>> {
           incident.id,
           fieldTruthMap([
             ["severity", makeTruthMeta({ label: "Incident severity", sourceType: "log_derived", path: OPENCLAW_LOGS_DIR, authoritative: false, fallback: false, updateCadence: "On request", updatedAt: incident.created_at, confidence: "derived", status: "integrated", note: "Incident severity is inferred from task failure and log severity patterns." })],
-            ["status", makeTruthMeta({ label: "Incident status", sourceType: "dashboard_overlay", path: `${DB_PATH}::incident.status`, authoritative: false, fallback: false, updateCadence: "Immediate on action", updatedAt: incident.resolved_at ?? incident.created_at, confidence: "overlay", status: "integrated", note: "Resolution status is managed by the dashboard overlay." })],
+            ["status", makeTruthMeta({ label: "Incident status", sourceType: "dashboard_overlay", path: `${DB_PATH}::incident.status`, authoritative: false, fallback: false, updateCadence: "Immediate on action", updatedAt: incident.updated_at, confidence: "overlay", status: "integrated", note: "Incident lifecycle state is managed by the dashboard overlay workflow." })],
+            ["owner", makeTruthMeta({ label: "Incident owner", sourceType: "dashboard_overlay", path: `${DB_PATH}::incident.owner`, authoritative: false, fallback: !incident.owner, updateCadence: "Immediate on action", updatedAt: incident.updated_at, confidence: "overlay", status: "integrated", note: "Incident ownership is captured in the local workflow overlay." })],
+            ["acknowledged_at", makeTruthMeta({ label: "Incident acknowledgement", sourceType: "dashboard_overlay", path: `${DB_PATH}::incident.acknowledged_at`, authoritative: false, fallback: !incident.acknowledged_at, updateCadence: "Immediate on action", updatedAt: incident.acknowledged_at ?? incident.created_at, confidence: "overlay", status: "integrated", note: "Acknowledgement state is persisted in the local workflow overlay." })],
             ["related_task", makeTruthMeta({ label: "Related task", sourceType: incident.related_task ? "composite" : "log_derived", path: `${OPENCLAW_LOGS_DIR} + ${DB_PATH}::task`, authoritative: false, fallback: false, updateCadence: "On request", updatedAt: incident.created_at, confidence: incident.related_task ? "derived" : "overlay", status: "integrated", note: "Task linkage is inferred from derived task and log correlation." })],
             ["related_agent", makeTruthMeta({ label: "Related agent", sourceType: incident.related_agent ? "composite" : "log_derived", path: `${OPENCLAW_CONFIG_PATH} + ${OPENCLAW_LOGS_DIR}`, authoritative: false, fallback: false, updateCadence: "On request", updatedAt: incident.created_at, confidence: incident.related_agent ? "derived" : "overlay", status: "integrated", note: "Agent linkage is inferred from task ownership and log context." })],
             ["created_at", makeTruthMeta({ label: "Incident created time", sourceType: "log_derived", path: OPENCLAW_LOGS_DIR, authoritative: false, fallback: false, updateCadence: "On request", updatedAt: incident.created_at, confidence: "derived", status: "integrated", note: "Created time is derived from the earliest failure signal associated with the incident." })],
@@ -2644,7 +2792,305 @@ async function computeIncidentsSnapshot(): Promise<ModuleSnapshot<Incident[]>> {
 
 export async function getIncidentsSnapshot(): Promise<ModuleSnapshot<Incident[]>> {
   const { value, diagnostics } = await getCachedValueWithDiagnostics(CACHE_PREFIX.incidents, CACHE_WINDOWS.incidents, computeIncidentsSnapshot);
-  return withSnapshotDiagnostics(value, diagnostics, STALE_THRESHOLDS.system);
+  return withSnapshotDiagnostics(value, diagnostics, STALE_THRESHOLDS.incidents);
+}
+
+function buildIncidentRelationIndex(incidents: Incident[]) {
+  const byIncidentId = new Map<string, string>();
+  const byTaskId = new Map<string, string[]>();
+  const byAgentId = new Map<string, string[]>();
+
+  incidents.forEach((incident) => {
+    byIncidentId.set(incident.id, incident.id);
+    if (incident.related_task) {
+      byTaskId.set(incident.related_task, [...(byTaskId.get(incident.related_task) ?? []), incident.id]);
+    }
+    if (incident.related_agent) {
+      byAgentId.set(incident.related_agent, [...(byAgentId.get(incident.related_agent) ?? []), incident.id]);
+    }
+  });
+
+  return { byIncidentId, byTaskId, byAgentId };
+}
+
+function getRelatedIncidentIds(
+  index: ReturnType<typeof buildIncidentRelationIndex>,
+  input: {
+    incidentId?: string | null;
+    taskId?: string | null;
+    agentId?: string | null;
+    targetType?: string | null;
+    targetId?: string | null;
+  },
+) {
+  const ids = new Set<string>();
+
+  if (input.incidentId && index.byIncidentId.has(input.incidentId)) {
+    ids.add(input.incidentId);
+  }
+  if (input.taskId) {
+    (index.byTaskId.get(input.taskId) ?? []).forEach((id) => ids.add(id));
+  }
+  if (input.agentId) {
+    (index.byAgentId.get(input.agentId) ?? []).forEach((id) => ids.add(id));
+  }
+  if (input.targetType === "incident" && input.targetId && index.byIncidentId.has(input.targetId)) {
+    ids.add(input.targetId);
+  }
+  if (input.targetType === "task" && input.targetId) {
+    (index.byTaskId.get(input.targetId) ?? []).forEach((id) => ids.add(id));
+  }
+  if (input.targetType === "agent" && input.targetId) {
+    (index.byAgentId.get(input.targetId) ?? []).forEach((id) => ids.add(id));
+  }
+
+  return [...ids];
+}
+
+function workflowEventToTimelineEvent(event: IncidentWorkflowEventRow): IncidentTimelineEvent {
+  return {
+    id: event.id,
+    incident_id: event.incident_id,
+    event_type: event.event_type,
+    timestamp: event.created_at,
+    title: event.title,
+    detail: event.detail,
+    actor: event.actor,
+    source: event.source,
+    owner: event.owner,
+    note_type: event.note_type,
+    from_status: event.from_status ? normalizeIncidentStatus(event.from_status) : null,
+    to_status: event.to_status ? normalizeIncidentStatus(event.to_status) : null,
+    control_mode: event.control_mode ?? null,
+    severity: event.severity ?? null,
+    related_target_type: event.related_target_type ?? null,
+    related_target_id: event.related_target_id ?? null,
+  };
+}
+
+async function computeIncidentWorkflowSnapshot(): Promise<ModuleSnapshot<Record<string, IncidentWorkflowEntry>>> {
+  const [incidentsSnapshot, logsSnapshot, recoveryHistorySnapshot, actionsSnapshot] = await Promise.all([
+    getIncidentsSnapshot(),
+    getLogsSnapshot(),
+    getRecoveryHistorySnapshot(),
+    getActionHistorySnapshot(),
+  ]);
+  const incidents = incidentsSnapshot.data;
+  const relationIndex = buildIncidentRelationIndex(incidents);
+  const workflowEvents = queryMany<IncidentWorkflowEventRow>(
+    "SELECT * FROM incident_workflow_event ORDER BY created_at DESC LIMIT 800",
+  );
+
+  const data: Record<string, IncidentWorkflowEntry> = Object.fromEntries(
+    incidents.map((incident) => [
+      incident.id,
+      {
+        notes: [] as IncidentNote[],
+        timeline: [
+          {
+            id: `${incident.id}:created`,
+            incident_id: incident.id,
+            event_type: "created",
+            timestamp: incident.created_at,
+            title: "Incident created",
+            detail: incident.title,
+            actor: null,
+            source: "incident",
+            owner: incident.owner,
+            note_type: null,
+            from_status: null,
+            to_status: incident.status,
+            control_mode: null,
+            severity: incident.severity,
+            related_target_type: "incident",
+            related_target_id: incident.id,
+          } as IncidentTimelineEvent,
+        ] as IncidentTimelineEvent[],
+        linkedActions: [],
+        recoveryAttempts: [],
+        relevantLogs: [],
+      } satisfies IncidentWorkflowEntry,
+    ]),
+  ) as Record<string, IncidentWorkflowEntry>;
+
+  workflowEvents.forEach((event) => {
+    const entry = data[event.incident_id];
+    if (!entry) {
+      return;
+    }
+    entry.timeline.push(workflowEventToTimelineEvent(event));
+    if (event.event_type === "note_added" && event.note_type) {
+      entry.notes.push({
+        id: event.id,
+        incident_id: event.incident_id,
+        note_type: event.note_type,
+        body: event.detail,
+        author: event.actor ?? "operator",
+        created_at: event.created_at,
+      });
+    }
+  });
+
+  logsSnapshot.data.forEach((log) => {
+    const relatedIds = getRelatedIncidentIds(relationIndex, {
+      incidentId: log.incident_id,
+      taskId: log.task_id,
+      agentId: log.agent,
+    });
+    relatedIds.forEach((incidentId) => {
+      const entry = data[incidentId];
+      if (!entry) {
+        return;
+      }
+      if (entry.relevantLogs.length < 12) {
+        entry.relevantLogs.push(log);
+      }
+      entry.timeline.push({
+        id: `log:${incidentId}:${log.id}`,
+        incident_id: incidentId,
+        event_type: "log",
+        timestamp: log.timestamp,
+        title: `${log.source} · ${log.event_type}`,
+        detail: log.message,
+        actor: log.agent,
+        source: "logs",
+        owner: null,
+        note_type: null,
+        from_status: null,
+        to_status: null,
+        control_mode: null,
+        severity: log.severity,
+        related_target_type: log.task_id ? "task" : log.incident_id ? "incident" : null,
+        related_target_id: log.task_id ?? log.incident_id ?? null,
+      });
+    });
+  });
+
+  recoveryHistorySnapshot.data.forEach((recovery) => {
+    const relatedIds = getRelatedIncidentIds(relationIndex, {
+      targetType: recovery.target_type,
+      targetId: recovery.target_id,
+    });
+    relatedIds.forEach((incidentId) => {
+      const entry = data[incidentId];
+      if (!entry) {
+        return;
+      }
+      if (entry.recoveryAttempts.length < 12) {
+        entry.recoveryAttempts.push(recovery);
+      }
+      entry.timeline.push({
+        id: `recovery:${incidentId}:${recovery.id}`,
+        incident_id: incidentId,
+        event_type: "recovery",
+        timestamp: recovery.timestamp,
+        title: recovery.action_id.replaceAll("_", " "),
+        detail: recovery.result,
+        actor: recovery.actor,
+        source: "recovery",
+        owner: null,
+        note_type: null,
+        from_status: null,
+        to_status: null,
+        control_mode: recovery.control_mode,
+        severity: null,
+        related_target_type: recovery.target_type,
+        related_target_id: recovery.target_id,
+      });
+    });
+  });
+
+  actionsSnapshot.data.forEach((action) => {
+    const relatedIds = getRelatedIncidentIds(relationIndex, {
+      targetType: action.target_type,
+      targetId: action.target_id,
+    });
+    relatedIds.forEach((incidentId) => {
+      const entry = data[incidentId];
+      if (!entry) {
+        return;
+      }
+      if (entry.linkedActions.length < 12) {
+        entry.linkedActions.push(action);
+      }
+      entry.timeline.push({
+        id: `action:${incidentId}:${action.id}`,
+        incident_id: incidentId,
+        event_type: "action",
+        timestamp: action.timestamp,
+        title: action.action.replaceAll("_", " "),
+        detail: action.result,
+        actor: action.actor,
+        source: "audit",
+        owner: null,
+        note_type: null,
+        from_status: null,
+        to_status: null,
+        control_mode: action.control_mode ?? null,
+        severity: null,
+        related_target_type: action.target_type,
+        related_target_id: action.target_id,
+      });
+    });
+  });
+
+  Object.values(data).forEach((entry) => {
+    entry.notes.sort((a, b) => b.created_at.localeCompare(a.created_at));
+    entry.timeline.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+    entry.timeline = entry.timeline.slice(0, 20);
+  });
+
+  return {
+    data,
+    meta: makeTruthMeta({
+      label: "Incident workflow",
+      sourceType: "composite",
+      path: `${DB_PATH}::incident + ${DB_PATH}::incident_workflow_event + ${DB_PATH}::audit_log + ${DB_PATH}::recovery_history + ${OPENCLAW_LOGS_DIR}`,
+      authoritative: false,
+      fallback: false,
+      updateCadence: "Immediate on workflow action",
+      updatedAt: latestTimestamp([
+        incidentsSnapshot.meta.updatedAt,
+        actionsSnapshot.meta.updatedAt,
+        recoveryHistorySnapshot.meta.updatedAt,
+        logsSnapshot.meta.updatedAt,
+        latestTimestamp(workflowEvents.map((event) => event.created_at)),
+      ]),
+      confidence: "derived",
+      status: "integrated",
+      note: "Incident workflow timelines combine incident overlay state, structured workflow events, logs, action history, and recovery attempts.",
+    }),
+  };
+}
+
+export async function getIncidentWorkflowSnapshot() {
+  const { value, diagnostics } = await getCachedValueWithDiagnostics(
+    CACHE_PREFIX.incidentWorkflow,
+    CACHE_WINDOWS.incidentWorkflow,
+    computeIncidentWorkflowSnapshot,
+  );
+  return withSnapshotDiagnostics(value, diagnostics, STALE_THRESHOLDS.incidentWorkflow);
+}
+
+export async function getIncidentWorkflow(incidentId: string) {
+  const [incident, workflowSnapshot] = await Promise.all([getIncidentById(incidentId), getIncidentWorkflowSnapshot()]);
+  if (!incident) {
+    return null;
+  }
+
+  const workflow = workflowSnapshot.data[incidentId] ?? {
+    notes: [],
+    timeline: [],
+    linkedActions: [],
+    recoveryAttempts: [],
+    relevantLogs: [],
+  };
+
+  return { incident, ...workflow, meta: workflowSnapshot.meta, diagnostics: workflowSnapshot.diagnostics };
+}
+
+export async function getIncidentTimeline(incidentId: string) {
+  return (await getIncidentWorkflow(incidentId))?.timeline ?? [];
 }
 
 async function computeMemorySnapshot(): Promise<ModuleSnapshot<MemoryIndex[]>> {
@@ -3290,13 +3736,15 @@ export async function getSourceTruthRegistry(): Promise<SourceTruthModule[]> {
 }
 
 export async function getCacheDiagnostics() {
-  const [system, sourceTruth, runbooks, actions, recoveryHistory, logs, schedules, probes, discovery] = await Promise.all([
+  const [system, sourceTruth, runbooks, actions, recoveryHistory, logs, incidents, incidentWorkflow, schedules, probes, discovery] = await Promise.all([
     getSystemSnapshot(),
     getSourceTruthRegistrySnapshot(),
     getRunbooksSnapshot(),
     getActionHistorySnapshot(),
     getRecoveryHistorySnapshot(),
     getLogsSnapshot(),
+    getIncidentsSnapshot(),
+    getIncidentWorkflowSnapshot(),
     getSchedulesSnapshot(),
     getEndpointProbesSnapshot(),
     getNativeControlDiscoverySnapshot(),
@@ -3309,10 +3757,45 @@ export async function getCacheDiagnostics() {
     { key: "actions", label: "Actions", diagnostics: actions.diagnostics ?? null, updatedAt: actions.meta.updatedAt, sourcePath: actions.meta.path },
     { key: "recovery-history", label: "Recovery History", diagnostics: recoveryHistory.diagnostics ?? null, updatedAt: recoveryHistory.meta.updatedAt, sourcePath: recoveryHistory.meta.path },
     { key: "logs", label: "Logs", diagnostics: logs.diagnostics ?? null, updatedAt: logs.meta.updatedAt, sourcePath: logs.meta.path },
+    { key: "incidents", label: "Incidents", diagnostics: incidents.diagnostics ?? null, updatedAt: incidents.meta.updatedAt, sourcePath: incidents.meta.path },
+    {
+      key: "incident-workflow",
+      label: "Incident workflow",
+      diagnostics: incidentWorkflow.diagnostics ?? null,
+      updatedAt: incidentWorkflow.meta.updatedAt,
+      sourcePath: incidentWorkflow.meta.path,
+    },
     { key: "scheduler", label: "Scheduler", diagnostics: schedules.diagnostics ?? null, updatedAt: schedules.meta.updatedAt, sourcePath: schedules.meta.path },
     { key: "endpoint-probes", label: "Endpoint probes", diagnostics: probes.diagnostics ?? null, updatedAt: probes.meta.updatedAt, sourcePath: probes.meta.path },
     { key: "native-discovery", label: "Native discovery", diagnostics: discovery.diagnostics ?? null, updatedAt: discovery.meta.updatedAt, sourcePath: discovery.meta.path },
   ];
+}
+
+export async function getPerformanceDiagnostics() {
+  const cache = await getCacheDiagnostics();
+  return {
+    generatedAt: timestamp(),
+    optimizedScopes: [
+      "logs parsing now reuses file-level parse cache until mtime/size changes",
+      "incident workflow now builds once per refresh window and is reused by /incidents and incident export",
+      "incident refresh invalidates only incident-adjacent caches instead of forcing unrelated pages to recompute",
+    ],
+    pages: ["system", "source-truth", "recovery", "actions", "logs", "scheduler", "incidents", "incident export"],
+    remainingExpensiveScopes: [
+      "native OpenClaw CLI discovery still depends on external command latency",
+      "cold source-truth refresh remains the heaviest multi-snapshot path",
+    ],
+    cacheHints: cache
+      .filter(
+        (entry) =>
+          entry.diagnostics?.cache.backgroundRefresh || entry.diagnostics?.cache.deliveryState === "stale-while-revalidate",
+      )
+      .map((entry) => ({
+        key: entry.key,
+        deliveryState: entry.diagnostics?.cache.deliveryState ?? null,
+        backgroundRefresh: entry.diagnostics?.cache.backgroundRefresh ?? false,
+      })),
+  };
 }
 
 export async function refreshSnapshot(scope: string) {
@@ -3365,6 +3848,17 @@ export async function refreshSnapshot(scope: string) {
       CACHE_PREFIX.recoveryHistory,
     ]);
     return getRunbooksSnapshot();
+  }
+
+  if (scope === "incidents") {
+    invalidateCachedKeys([
+      CACHE_PREFIX.incidents,
+      CACHE_PREFIX.incidentWorkflow,
+      CACHE_PREFIX.actionHistory,
+      CACHE_PREFIX.recoveryHistory,
+      CACHE_PREFIX.logs,
+    ]);
+    return getIncidentsSnapshot();
   }
 
   if (scope === "actions") {
@@ -4012,10 +4506,20 @@ export async function getIncidentById(id: string) {
   return (await getIncidents()).find((incident) => incident.id === id) ?? null;
 }
 
-export async function resolveIncident(id: string) {
+async function persistIncidentMutation(
+  id: string,
+  options: {
+    action: string;
+    actor?: string;
+    title: string;
+    detail: string;
+    eventType: IncidentTimelineEventType;
+    apply: (incident: Incident, now: string) => Incident;
+  },
+) {
   return runAuditedAction(
     {
-      action: "resolve_incident",
+      action: options.action,
       targetType: "incident",
       targetId: id,
       risk: "low",
@@ -4023,20 +4527,153 @@ export async function resolveIncident(id: string) {
       sourcePath: `${DB_PATH}::incident`,
     },
     async () => {
+      const current = ensureIncidentRecord(id);
+      if (!current) {
+        throw new Error("Incident not found");
+      }
+      const now = timestamp();
+      const updated = normalizeIncidentRecord(options.apply(current, now));
+      upsertIncidentRecord(updated);
+      writeIncidentWorkflowEvent({
+        incident_id: id,
+        event_type: options.eventType,
+        actor: options.actor ?? "operator",
+        title: options.title,
+        detail: options.detail,
+        owner: updated.owner,
+        note_type: null,
+        from_status: current.status,
+        to_status: updated.status,
+        control_mode: "overlay",
+        source: "incident_workflow",
+        severity: null,
+        related_target_type: "incident",
+        related_target_id: id,
+        createdAt: now,
+      });
+      writeEvent("incidents", "info", options.action, options.detail, undefined, updated.related_task, id);
+      return {
+        data: updated,
+        message: options.detail,
+        sourcePath: `${DB_PATH}::incident`,
+        targetLabel: current.title,
+      };
+    },
+  );
+}
+
+export async function acknowledgeIncident(id: string, actor = "operator") {
+  return persistIncidentMutation(id, {
+    action: "acknowledge_incident",
+    actor,
+    title: "Incident acknowledged",
+    detail: `Incident ${id} acknowledged by ${actor}.`,
+    eventType: "acknowledged",
+    apply: (incident, now) => ({
+      ...incident,
+      status: incident.status === "resolved" ? "resolved" : incident.status === "mitigated" ? "mitigated" : "acknowledged",
+      acknowledged_at: incident.acknowledged_at ?? now,
+      acknowledged_by: incident.acknowledged_by ?? actor,
+      updated_at: now,
+    }),
+  });
+}
+
+export async function updateIncidentOwner(id: string, owner: string, actor = "operator") {
+  const normalizedOwner = owner.trim();
+  if (!normalizedOwner) {
+    throw new Error("Owner is required.");
+  }
+  return persistIncidentMutation(id, {
+    action: "set_incident_owner",
+    actor,
+    title: "Incident owner updated",
+    detail: `Incident ${id} owner set to ${normalizedOwner}.`,
+    eventType: "owner_changed",
+    apply: (incident, now) => ({
+      ...incident,
+      owner: normalizedOwner,
+      updated_at: now,
+    }),
+  });
+}
+
+export async function addIncidentNote(
+  id: string,
+  input: { note: string; noteType?: IncidentNoteType; actor?: string },
+) {
+  const body = input.note.trim();
+  if (!body) {
+    throw new Error("Note is required.");
+  }
+
+  return runAuditedAction(
+    {
+      action: "add_incident_note",
+      targetType: "incident",
+      targetId: id,
+      risk: "low",
+      controlMode: "overlay",
+      sourcePath: `${DB_PATH}::incident_workflow_event`,
+    },
+    async () => {
       const incident = ensureIncidentRecord(id);
       if (!incident) {
         throw new Error("Incident not found");
       }
-      database().prepare("UPDATE incident SET status = 'resolved', resolved_at = ? WHERE id = ?").run(timestamp(), id);
-      writeEvent("incidents", "info", "resolve_incident", `Incident ${id} resolved.`, undefined, undefined, id);
+      const now = timestamp();
+      const updated = normalizeIncidentRecord({ ...incident, updated_at: now });
+      upsertIncidentRecord(updated);
+      writeIncidentWorkflowEvent({
+        incident_id: id,
+        event_type: "note_added",
+        actor: input.actor ?? "operator",
+        title: "Incident note added",
+        detail: body,
+        owner: incident.owner,
+        note_type: input.noteType ?? "observation",
+        from_status: incident.status,
+        to_status: incident.status,
+        control_mode: "overlay",
+        source: "incident_notes",
+        severity: null,
+        related_target_type: "incident",
+        related_target_id: id,
+        createdAt: now,
+      });
+      writeEvent("incidents", "info", "add_incident_note", `Incident ${id} note added.`, undefined, incident.related_task, id);
+      const workflow = await getIncidentWorkflow(id);
       return {
-        data: await getIncidentById(id),
-        message: `Incident ${id} was resolved in the dashboard overlay.`,
-        sourcePath: `${DB_PATH}::incident`,
+        data: workflow,
+        message: `Incident ${id} note saved.`,
+        sourcePath: `${DB_PATH}::incident_workflow_event`,
         targetLabel: incident.title,
       };
     },
   );
+}
+
+export async function updateIncidentStatus(id: string, status: Incident["status"], actor = "operator") {
+  const nextStatus = normalizeIncidentStatus(status);
+  return persistIncidentMutation(id, {
+    action: "set_incident_status",
+    actor,
+    title: "Incident status updated",
+    detail: `Incident ${id} moved to ${nextStatus}.`,
+    eventType: "status_changed",
+    apply: (incident, now) => ({
+      ...incident,
+      status: nextStatus,
+      acknowledged_at: nextStatus === "open" ? incident.acknowledged_at : incident.acknowledged_at ?? now,
+      acknowledged_by: nextStatus === "open" ? incident.acknowledged_by : incident.acknowledged_by ?? actor,
+      resolved_at: nextStatus === "resolved" ? now : null,
+      updated_at: now,
+    }),
+  });
+}
+
+export async function resolveIncident(id: string) {
+  return updateIncidentStatus(id, "resolved");
 }
 
 export async function getRecoveryActions(incidentId: string): Promise<RecoveryAction[]> {
@@ -4548,8 +5185,9 @@ export async function exportIncidentReport(
   options: { incidentId?: string; locale?: string | Locale } = {},
 ) {
   const { locale, t, yesNo, timestamp: ts } = buildReportHelpers(options.locale);
-  const [incidentsSnapshot, logsSnapshot, recoveryHistorySnapshot, sourceTruthSnapshot, actionsSnapshot] = await Promise.all([
+  const [incidentsSnapshot, workflowSnapshot, logsSnapshot, recoveryHistorySnapshot, sourceTruthSnapshot, actionsSnapshot] = await Promise.all([
     getIncidentsSnapshot(),
+    getIncidentWorkflowSnapshot(),
     getLogsSnapshot(),
     getRecoveryHistorySnapshot(),
     getSourceTruthRegistrySnapshot(),
@@ -4561,35 +5199,21 @@ export async function exportIncidentReport(
 
   const reportIncidents = await Promise.all(
     incidents.map(async (incident) => {
+      const workflow = workflowSnapshot.data[incident.id] ?? {
+        notes: [],
+        timeline: [],
+        linkedActions: [],
+        recoveryAttempts: [],
+        relevantLogs: [],
+      };
       const recoveryActions = await getRecoveryActions(incident.id);
-      const relevantLogs = logsSnapshot.data
-        .filter(
-          (entry) =>
-            entry.incident_id === incident.id ||
-            (incident.related_task ? entry.task_id === incident.related_task : false) ||
-            (incident.related_agent ? entry.agent === incident.related_agent : false),
-        )
-        .slice(0, 8);
-      const recentRecovery = recoveryHistorySnapshot.data
-        .filter(
-          (entry) =>
-            entry.target_id === incident.id ||
-            (incident.related_task ? entry.target_id === incident.related_task : false) ||
-            (incident.related_agent ? entry.target_id === incident.related_agent : false),
-        )
-        .slice(0, 8);
-      const recentActions = actionsSnapshot.data
-        .filter(
-          (entry) =>
-            entry.target_id === incident.id ||
-            (incident.related_task ? entry.target_id === incident.related_task : false) ||
-            (incident.related_agent ? entry.target_id === incident.related_agent : false),
-        )
-        .slice(0, 8);
 
       return {
         ...incident,
         summary: incident.title,
+        acknowledged: Boolean(incident.acknowledged_at),
+        notes: workflow.notes.slice(0, 12),
+        timeline: workflow.timeline.slice(0, 20),
         sourceTruthSummary: sourceTruthSnapshot.data
           .filter((entry) => ["system", "incidents", "logs", "recovery", "actions"].includes(entry.module))
           .map((entry) => ({
@@ -4599,9 +5223,16 @@ export async function exportIncidentReport(
             fallback: entry.meta.fallback,
             updatedAt: entry.meta.updatedAt,
           })),
-        relevantLogs,
-        recentRecoveryActions: recentRecovery,
-        recentActions,
+        freshnessSummary: {
+          incidents: summarizeSnapshot(incidentsSnapshot.meta, incidentsSnapshot.diagnostics, locale),
+          workflow: summarizeSnapshot(workflowSnapshot.meta, workflowSnapshot.diagnostics, locale),
+          logs: summarizeSnapshot(logsSnapshot.meta, logsSnapshot.diagnostics, locale),
+          recovery: summarizeSnapshot(recoveryHistorySnapshot.meta, recoveryHistorySnapshot.diagnostics, locale),
+          actions: summarizeSnapshot(actionsSnapshot.meta, actionsSnapshot.diagnostics, locale),
+        },
+        relevantLogs: workflow.relevantLogs.slice(0, 8),
+        recentRecoveryActions: workflow.recoveryAttempts.slice(0, 8),
+        recentActions: workflow.linkedActions.slice(0, 8),
         controlModeNotes: recoveryActions.map((action) => ({
           action: action.id,
           controlMode: action.controlMode,
@@ -4625,8 +5256,10 @@ export async function exportIncidentReport(
     locale,
     freshness: {
       incidents: summarizeSnapshot(incidentsSnapshot.meta, incidentsSnapshot.diagnostics, locale),
+      workflow: summarizeSnapshot(workflowSnapshot.meta, workflowSnapshot.diagnostics, locale),
       logs: summarizeSnapshot(logsSnapshot.meta, logsSnapshot.diagnostics, locale),
       recovery: summarizeSnapshot(recoveryHistorySnapshot.meta, recoveryHistorySnapshot.diagnostics, locale),
+      actions: summarizeSnapshot(actionsSnapshot.meta, actionsSnapshot.diagnostics, locale),
     },
     incidents: reportIncidents,
   };
@@ -4644,8 +5277,10 @@ export async function exportIncidentReport(
     "",
     ...markdownList([
       `${t("nav.incidents")} | ${labelFreshnessState(report.freshness.incidents, t)} | ${report.freshness.incidents.ageLabel ?? t("truth.updatedUnknown")} | ${yesNo(report.freshness.incidents.stale)}`,
+      `${t("section.incidentWorkflow")} | ${labelFreshnessState(report.freshness.workflow, t)} | ${report.freshness.workflow.ageLabel ?? t("truth.updatedUnknown")} | ${yesNo(report.freshness.workflow.stale)}`,
       `${t("nav.logs")} | ${labelFreshnessState(report.freshness.logs, t)} | ${report.freshness.logs.ageLabel ?? t("truth.updatedUnknown")} | ${yesNo(report.freshness.logs.stale)}`,
       `${t("page.recovery.title")} | ${labelFreshnessState(report.freshness.recovery, t)} | ${report.freshness.recovery.ageLabel ?? t("truth.updatedUnknown")} | ${yesNo(report.freshness.recovery.stale)}`,
+      `${t("nav.actions")} | ${labelFreshnessState(report.freshness.actions, t)} | ${report.freshness.actions.ageLabel ?? t("truth.updatedUnknown")} | ${yesNo(report.freshness.actions.stale)}`,
     ]),
     "",
   ];
@@ -4655,9 +5290,26 @@ export async function exportIncidentReport(
     lines.push("");
     lines.push(`- ${t("label.severity")}: ${labelRiskValue(incident.severity, t)}`);
     lines.push(`- ${t("label.status")}: ${labelIncidentStatus(incident.status, t)}`);
+    lines.push(`- ${t("label.acknowledged")}: ${yesNo(incident.acknowledged)}`);
+    lines.push(`- ${t("label.owner")}: ${incident.owner ?? "-"}`);
     lines.push(`- ${t("label.agent")}: ${incident.related_agent ?? "-"}`);
     lines.push(`- ${t("label.taskRef")}: ${incident.related_task ?? "-"}`);
     lines.push(`- ${t("label.lastUpdated")}: ${ts(incident.resolved_at ?? incident.created_at)}`);
+    lines.push("");
+    lines.push(`### ${t("label.exportSummary")}`);
+    lines.push("");
+    lines.push(
+      ...markdownList([
+        `${t("label.status")}: ${labelIncidentStatus(incident.status, t)}`,
+        `${t("label.owner")}: ${incident.owner ?? "-"}`,
+        `${t("label.acknowledged")}: ${yesNo(incident.acknowledged)}`,
+        `${t("label.notes")}: ${incident.notes.length}`,
+        `${t("label.timeline")}: ${incident.timeline.length}`,
+        `${t("label.recoveryHistory")}: ${incident.recentRecoveryActions.length}`,
+        `${t("label.recentActions")}: ${incident.recentActions.length}`,
+        `${t("label.freshness")}: ${labelFreshnessState(incident.freshnessSummary.workflow, t)}`,
+      ]),
+    );
     lines.push("");
     lines.push(`### ${t("label.sourceTruth")}`);
     lines.push("");
@@ -4667,6 +5319,22 @@ export async function exportIncidentReport(
           (entry) =>
             `${labelModuleValue(entry.module, t)} | ${labelSourceTypeValue(entry.sourceType, t)} | ${entry.confidence} | ${entry.fallback ? t("ops.state.fallback") : t("ops.state.live")} | ${ts(entry.updatedAt)}`,
         ),
+      ),
+    );
+    lines.push("");
+    lines.push(`### ${t("label.incidentNotes")}`);
+    lines.push("");
+    lines.push(
+      ...markdownList(
+        incident.notes.map((note) => `${ts(note.created_at)} | ${t(`enum.incidentNoteType.${note.note_type}`)} | ${note.author} | ${note.body}`),
+      ),
+    );
+    lines.push("");
+    lines.push(`### ${t("label.timeline")}`);
+    lines.push("");
+    lines.push(
+      ...markdownList(
+        incident.timeline.map((entry) => `${ts(entry.timestamp)} | ${entry.event_type} | ${entry.title} | ${entry.detail}`),
       ),
     );
     lines.push("");
@@ -4825,7 +5493,9 @@ export async function exportOpsSummary(format: "json" | "md" = "md", localeInput
     system: systemSnapshot.data,
     incidentCounts: {
       open: incidentsSnapshot.data.filter((incident) => incident.status === "open").length,
-      monitoring: incidentsSnapshot.data.filter((incident) => incident.status === "monitoring").length,
+      acknowledged: incidentsSnapshot.data.filter((incident) => incident.status === "acknowledged").length,
+      investigating: incidentsSnapshot.data.filter((incident) => incident.status === "investigating").length,
+      mitigated: incidentsSnapshot.data.filter((incident) => incident.status === "mitigated").length,
       resolved: incidentsSnapshot.data.filter((incident) => incident.status === "resolved").length,
     },
     pendingApprovals: approvalsSnapshot.data.filter((approval) => approval.status === "pending").length,
@@ -4869,7 +5539,9 @@ export async function exportOpsSummary(format: "json" | "md" = "md", localeInput
     `## ${t("nav.incidents")}`,
     "",
     `- ${labelIncidentStatus("open", t)}: ${report.incidentCounts.open}`,
-    `- ${labelIncidentStatus("monitoring", t)}: ${report.incidentCounts.monitoring}`,
+    `- ${labelIncidentStatus("acknowledged", t)}: ${report.incidentCounts.acknowledged}`,
+    `- ${labelIncidentStatus("investigating", t)}: ${report.incidentCounts.investigating}`,
+    `- ${labelIncidentStatus("mitigated", t)}: ${report.incidentCounts.mitigated}`,
     `- ${labelIncidentStatus("resolved", t)}: ${report.incidentCounts.resolved}`,
     "",
     `## ${t("label.staleWarnings")}`,

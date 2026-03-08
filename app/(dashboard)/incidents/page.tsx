@@ -1,32 +1,38 @@
+import { IncidentWorkflowPanel } from "@/components/incidents/incident-workflow-panel";
 import { ActionButton } from "@/components/shared/action-button";
 import { Badge } from "@/components/shared/badge";
 import { ControlModeBadge } from "@/components/shared/control-mode-badge";
 import { FieldTruthDetails } from "@/components/shared/field-truth";
 import { PageHeader } from "@/components/shared/page-header";
 import { Panel } from "@/components/shared/panel";
+import { SnapshotStatusRail } from "@/components/shared/snapshot-status-rail";
 import { TruthBadges } from "@/components/shared/truth-badges";
 import { labelActionName, labelActionStatus, labelIncidentStatus, labelRisk } from "@/lib/i18n/labels";
 import { getServerTranslator } from "@/lib/i18n/server";
-import { getIncidentsSnapshot, getRecoveryActions, getRecoveryHistory, getTasksSnapshot } from "@/lib/openclaw/connector";
+import { getIncidentWorkflowSnapshot, getIncidentsSnapshot, getRecoveryActions, getRecoveryHistory, getTasksSnapshot } from "@/lib/openclaw/connector";
 
 export default async function IncidentsPage() {
   const t = await getServerTranslator();
-  const [incidentsSnapshot, tasksSnapshot, recoveryHistory] = await Promise.all([getIncidentsSnapshot(), getTasksSnapshot(), getRecoveryHistory()]);
+  const [incidentsSnapshot, tasksSnapshot, recoveryHistory, workflowSnapshot] = await Promise.all([
+    getIncidentsSnapshot(),
+    getTasksSnapshot(),
+    getRecoveryHistory(),
+    getIncidentWorkflowSnapshot(),
+  ]);
   const incidents = incidentsSnapshot.data;
   const tasks = tasksSnapshot.data;
   const failedTasks = tasks.filter((task) => task.status === "failed");
   const blockedTasks = tasks.filter((task) => task.status === "blocked");
 
-  const actionLabels: Record<string, string> = {
-    restart_gateway: t("actions.restartGateway"),
-    run_doctor: t("actions.runDoctor"),
-    rerun_task: t("actions.rerun"),
-    kill_task: t("actions.kill"),
-  };
-
   return (
     <div className="space-y-6">
       <PageHeader eyebrow={t("page.incidents.eyebrow")} title={t("page.incidents.title")} description={t("page.incidents.description")} />
+      <SnapshotStatusRail
+        meta={workflowSnapshot.meta}
+        diagnostics={workflowSnapshot.diagnostics}
+        refreshScope="incidents"
+        staleMessage={t("warning.incidentsStale")}
+      />
       <TruthBadges meta={incidentsSnapshot.meta} />
 
       <div className="grid gap-4 xl:grid-cols-[1.4fr_0.8fr]">
@@ -35,6 +41,7 @@ export default async function IncidentsPage() {
             incidents.map(async (incident) => {
               const actions = await getRecoveryActions(incident.id);
               const truth = incidentsSnapshot.fieldTruth?.byId?.[incident.id];
+              const workflow = workflowSnapshot.data[incident.id] ?? { notes: [], timeline: [], linkedActions: [], recoveryAttempts: [], relevantLogs: [] };
               return (
                 <Panel key={incident.id}>
                   <div className="space-y-4">
@@ -48,10 +55,12 @@ export default async function IncidentsPage() {
                     <div className="flex flex-wrap gap-3">
                       <FieldTruthDetails meta={truth?.severity} />
                       <FieldTruthDetails meta={truth?.status} />
+                      <FieldTruthDetails meta={truth?.owner} />
+                      <FieldTruthDetails meta={truth?.acknowledged_at} />
                       <FieldTruthDetails meta={truth?.related_task} />
                     </div>
                     <TruthBadges meta={incidentsSnapshot.meta} />
-                    <div className="grid gap-4 md:grid-cols-2">
+                    <div className="grid gap-4 md:grid-cols-3">
                       <div>
                         <p className="text-xs uppercase tracking-[0.18em] text-muted">{t("label.type")}</p>
                         <p className="mt-2 text-sm text-soft">{incident.type}</p>
@@ -62,28 +71,20 @@ export default async function IncidentsPage() {
                         <p className="mt-2 text-sm text-soft">{new Date(incident.created_at).toLocaleString()}</p>
                         <FieldTruthDetails meta={truth?.created_at} className="mt-2" />
                       </div>
+                      <div>
+                        <p className="text-xs uppercase tracking-[0.18em] text-muted">{t("label.incidentOwner")}</p>
+                        <p className="mt-2 text-sm text-soft">{incident.owner ?? t("common.unassigned")}</p>
+                        <p className="mt-2 text-xs uppercase tracking-[0.16em] text-muted">
+                          {incident.acknowledged_at ? `${t("label.acknowledged")}: ${new Date(incident.acknowledged_at).toLocaleString()}` : t("common.never")}
+                        </p>
+                      </div>
                     </div>
-                    <div className="flex flex-wrap gap-2">
-                      {actions.map((action) => (
-                        <div key={action.id} className="flex flex-wrap items-center gap-2">
-                          <ControlModeBadge mode={action.controlMode} />
-                          <ActionButton
-                            endpoint={`/api/incidents/${incident.id}/actions`}
-                            label={actionLabels[action.id] ?? action.label}
-                            body={{ action: action.id }}
-                            risk={action.risk}
-                            tone={action.risk === "critical" ? "danger" : "default"}
-                          />
-                        </div>
-                      ))}
-                      <ActionButton endpoint={`/api/incidents/${incident.id}/actions`} label={t("actions.resolve")} body={{ action: "resolve" }} risk="low" />
-                      <a
-                        href={`/logs?query=${encodeURIComponent(incident.related_task ?? incident.id)}`}
-                        className="rounded-full border border-white/12 bg-white/5 px-4 py-2 text-xs font-semibold uppercase tracking-[0.18em] text-soft"
-                      >
-                        {t("actions.openRelatedLogs")}
-                      </a>
-                    </div>
+                    <IncidentWorkflowPanel
+                      incident={incident}
+                      workflow={workflow}
+                      actions={actions}
+                      logsHref={`/logs?query=${encodeURIComponent(incident.related_task ?? incident.id)}`}
+                    />
                   </div>
                 </Panel>
               );

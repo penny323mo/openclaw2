@@ -1,21 +1,43 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
+  acknowledgeIncident,
+  addIncidentNote,
   getIncidentById,
   killTask,
   rerunTask,
   resolveIncident,
   restartGateway,
   runDoctor,
+  updateIncidentOwner,
+  updateIncidentStatus,
 } from "@/lib/openclaw/connector";
 import { jsonError } from "@/lib/api/http";
 
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
-    const body = (await request.json()) as { action: string };
+    const body = (await request.json()) as {
+      action: string;
+      owner?: string;
+      note?: string;
+      noteType?: "observation" | "action" | "handoff" | "recovery";
+      status?: "open" | "acknowledged" | "investigating" | "mitigated" | "resolved";
+    };
     const { id } = await params;
     const incident = await getIncidentById(id);
     if (!incident) {
       return jsonError("Incident not found", 404);
+    }
+    if (body.action === "acknowledge") {
+      return NextResponse.json(await acknowledgeIncident(id));
+    }
+    if (body.action === "set_owner") {
+      return NextResponse.json(await updateIncidentOwner(id, body.owner ?? ""));
+    }
+    if (body.action === "add_note") {
+      return NextResponse.json(await addIncidentNote(id, { note: body.note ?? "", noteType: body.noteType }));
+    }
+    if (body.action === "set_status") {
+      return NextResponse.json(await updateIncidentStatus(id, body.status ?? "open"));
     }
     if (body.action === "resolve") {
       return NextResponse.json(await resolveIncident(id));

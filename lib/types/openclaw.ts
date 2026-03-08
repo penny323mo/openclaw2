@@ -8,9 +8,19 @@ export type TaskStatus =
   | "failed";
 export type RiskLevel = "low" | "medium" | "high" | "critical";
 export type ApprovalStatus = "pending" | "approved" | "rejected";
-export type IncidentStatus = "open" | "monitoring" | "resolved";
+export type IncidentStatus = "open" | "acknowledged" | "investigating" | "mitigated" | "resolved";
 export type IncidentSeverity = "low" | "medium" | "high" | "critical";
 export type Severity = "info" | "warning" | "error" | "critical";
+export type IncidentNoteType = "observation" | "action" | "handoff" | "recovery";
+export type IncidentTimelineEventType =
+  | "created"
+  | "acknowledged"
+  | "owner_changed"
+  | "note_added"
+  | "status_changed"
+  | "log"
+  | "action"
+  | "recovery";
 export type SourceType =
   | "gateway_api"
   | "local_endpoint"
@@ -210,8 +220,40 @@ export type Incident = {
   status: IncidentStatus;
   related_agent: string | null;
   related_task: string | null;
+  owner: string | null;
+  acknowledged_at: string | null;
+  acknowledged_by: string | null;
   created_at: string;
   resolved_at: string | null;
+  updated_at: string;
+};
+
+export type IncidentNote = {
+  id: string;
+  incident_id: string;
+  note_type: IncidentNoteType;
+  body: string;
+  author: string;
+  created_at: string;
+};
+
+export type IncidentTimelineEvent = {
+  id: string;
+  incident_id: string;
+  event_type: IncidentTimelineEventType;
+  timestamp: string;
+  title: string;
+  detail: string;
+  actor: string | null;
+  source: string;
+  owner: string | null;
+  note_type: IncidentNoteType | null;
+  from_status: IncidentStatus | null;
+  to_status: IncidentStatus | null;
+  control_mode: ControlMode | null;
+  severity: Severity | IncidentSeverity | null;
+  related_target_type: string | null;
+  related_target_id: string | null;
 };
 
 export type AuditLog = {

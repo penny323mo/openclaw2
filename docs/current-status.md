@@ -2,9 +2,10 @@
 
 ## Version
 
-- `0.1.0`
-- Current state: Phase 6 complete
-- Latest handoff: `docs/handoff-phase6.md`
+- `0.7.0-beta`
+- Current state: Phase 7 complete
+- Latest handoff: `docs/handoff-phase7.md`
+- Git baseline captured before Phase 7 changes: `phase-6-baseline`
 
 ## Completed Phases
 
@@ -14,6 +15,7 @@
 - Phase 4: native control classification, recovery center, field-level truth, hardened action history
 - Phase 5: snapshot/cache layer, background refresh, report export, deeper native control discovery
 - Phase 6: observability polish, refresh rails, deeper native evidence, and bilingual report productization
+- Phase 7: git/versioning discipline, incident workflow productization, and heavier-data performance refinement
 
 ## Core Data Sources
 
@@ -53,7 +55,7 @@
 - agent pause
 - task rerun / kill / assign / status move
 - approval decisions
-- incident resolve
+- incident acknowledge / owner / notes / lifecycle transitions / resolve
 - pause system
 - read-only / safe mode toggles
 
@@ -69,45 +71,39 @@
 - `/logs`
 - `/incidents`
 
+## Phase 7 Deliverables
+
+- Git initialized in-place with a clean baseline tag: `phase-6-baseline`
+- Practical versioning/rollback docs added:
+  - `docs/versioning.md`
+  - `docs/rollback-guide.md`
+  - `docs/phase-log.md`
+- Incident workflow now supports:
+  - acknowledge without resolving
+  - owner assignment / reassignment
+  - structured persistent notes
+  - lifecycle transitions: `open`, `acknowledged`, `investigating`, `mitigated`, `resolved`
+  - compact incident timeline composed from workflow events, logs, action history, and recovery attempts
+  - richer incident export metadata
+- Performance refinements now include:
+  - file-level log parsing reuse keyed by file mtime/size
+  - cached incident workflow indexing reused by `/incidents` and incident export
+  - incident-scoped refresh through `/api/refresh`
+  - connector performance diagnostics via `getPerformanceDiagnostics()`
+
 ## Known Limitations
 
 - Non-main agent ping is still overlay-only.
-- Task rerun/kill are still overlay-only.
-- Approval actions are dashboard-managed.
-- Task rerun/kill still lack native task lifecycle mapping.
+- Task rerun/kill are still overlay-only and do not map to a verified native task lifecycle command.
 - Approval decisioning is still dashboard-managed even though native approval policy inspection is available.
-- `system` is still a composite view over native and overlay sources.
+- `system` remains a composite operational view over native and overlay sources.
+- Cold `/source-truth` refresh and native CLI discovery are still the heaviest refresh paths.
 
 ## Handoff Convention
 
 - After each completed phase, add a new handoff file at `docs/handoff-phaseX.md`.
 - Keep `docs/current-status.md` updated to point to the latest handoff file and acceptance snapshot.
-
-## Phase 6 Deliverables
-
-- Heavy operational pages now show clearer freshness rails with:
-  - last updated
-  - snapshot age
-  - last successful refresh
-  - live / cached / stale-while-revalidate / fallback
-  - cache hit/miss and cache origin
-  - stale warnings and expandable cache diagnostics
-- Manual refresh is available for:
-  - `/system`
-  - `/source-truth`
-  - `/recovery`
-  - `/actions`
-  - `/logs`
-  - `/scheduler`
-- Refresh remains a safe read path and is allowed in read-only mode.
-- Native discovery now records richer evidence from:
-  - `openclaw gateway probe --json`
-  - `openclaw system heartbeat last --json`
-  - `openclaw approvals set --help`
-  - `openclaw cron edit --help`
-- Capability reporting now exposes clearer explanations, evidence, and verification timestamps.
-- Incident, recovery, action-history, and ops-summary exports support localized markdown/json output.
-- SSE live events now emit an immediate connection event before slower snapshot work completes.
+- Keep git baselines aligned with documented phases in `docs/versioning.md` and `docs/phase-log.md`.
 
 ## Last Verified
 

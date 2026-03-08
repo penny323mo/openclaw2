@@ -12,7 +12,7 @@ type SeedTask = [string, string, string, string, string | null, string, number, 
 type SeedApproval = [string, string | null, string, string, string, string, string, string, string, string | null];
 type SeedSchedule = [string, string, string, string, string, number, string | null, string | null, number, string | null];
 type SeedEvent = [string, string, string, string | null, string, string, string, string | null, string | null];
-type SeedIncident = [string, string, string, string, string, string | null, string | null, string, string | null];
+type SeedIncident = [string, string, string, string, string, string | null, string | null, string | null, string | null, string | null, string, string | null, string];
 type SeedAudit = [string, string, string, string, string, string, string];
 type SeedProject = [string, string, string, string, number, number, string, string];
 type SeedTeam = [string, string, string, string | null, string, string, string];
@@ -99,9 +99,33 @@ function createTables(database: Database.Database) {
       status TEXT NOT NULL,
       related_agent TEXT,
       related_task TEXT,
+      owner TEXT,
+      acknowledged_at TEXT,
+      acknowledged_by TEXT,
       created_at TEXT NOT NULL,
-      resolved_at TEXT
+      resolved_at TEXT,
+      updated_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS incident_workflow_event (
+      id TEXT PRIMARY KEY,
+      incident_id TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      actor TEXT,
+      title TEXT NOT NULL,
+      detail TEXT NOT NULL,
+      owner TEXT,
+      note_type TEXT,
+      from_status TEXT,
+      to_status TEXT,
+      control_mode TEXT,
+      source TEXT NOT NULL,
+      severity TEXT,
+      related_target_type TEXT,
+      related_target_id TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_incident_workflow_event_incident_created_at
+      ON incident_workflow_event(incident_id, created_at DESC);
     CREATE TABLE IF NOT EXISTS audit_log (
       id TEXT PRIMARY KEY,
       actor TEXT NOT NULL,
@@ -238,6 +262,57 @@ function ensurePhaseFourSchema(database: Database.Database) {
   `);
 }
 
+function ensurePhaseSevenSchema(database: Database.Database) {
+  const incidentColumns: Array<[string, string]> = [
+    ["owner", "TEXT"],
+    ["acknowledged_at", "TEXT"],
+    ["acknowledged_by", "TEXT"],
+    ["updated_at", "TEXT"],
+  ];
+
+  incidentColumns.forEach(([column, sqlType]) => {
+    if (!columnExists(database, "incident", column)) {
+      database.exec(`ALTER TABLE incident ADD COLUMN ${column} ${sqlType}`);
+    }
+  });
+
+  database.exec(`
+    CREATE INDEX IF NOT EXISTS idx_incident_status_updated_at ON incident(status, updated_at DESC);
+    CREATE TABLE IF NOT EXISTS incident_workflow_event (
+      id TEXT PRIMARY KEY,
+      incident_id TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      actor TEXT,
+      title TEXT NOT NULL,
+      detail TEXT NOT NULL,
+      owner TEXT,
+      note_type TEXT,
+      from_status TEXT,
+      to_status TEXT,
+      control_mode TEXT,
+      source TEXT NOT NULL,
+      severity TEXT,
+      related_target_type TEXT,
+      related_target_id TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_incident_workflow_event_incident_created_at
+      ON incident_workflow_event(incident_id, created_at DESC);
+  `);
+
+  database.exec(`
+    UPDATE incident
+    SET status = 'investigating'
+    WHERE status = 'monitoring'
+  `);
+
+  database.exec(`
+    UPDATE incident
+    SET updated_at = COALESCE(updated_at, resolved_at, acknowledged_at, created_at)
+    WHERE updated_at IS NULL OR updated_at = ''
+  `);
+}
+
 function seedTable<T extends unknown[]>(database: Database.Database, table: string, columns: string, rows: T[]) {
   const count = database.prepare(`SELECT COUNT(*) as count FROM ${table}`).get() as { count: number };
   if (count.count > 0) {
@@ -286,9 +361,9 @@ function seedDatabase(database: Database.Database) {
   ];
 
   const incidents: SeedIncident[] = [
-    ["inc-401", "Gateway restart loop detected", "gateway", "critical", "open", "agent-recover", "task-104", isoHoursAgo(1.2), null],
-    ["inc-402", "Scheduler timeout backlog", "cron_failure", "high", "monitoring", "agent-recover", "task-106", isoHoursAgo(3.5), null],
-    ["inc-403", "Archive index mismatch", "stuck_task", "medium", "open", "agent-archive", "task-102", isoHoursAgo(5.2), null],
+    ["inc-401", "Gateway restart loop detected", "gateway", "critical", "open", "agent-recover", "task-104", "operator", null, null, isoHoursAgo(1.2), null, isoHoursAgo(1.2)],
+    ["inc-402", "Scheduler timeout backlog", "cron_failure", "high", "investigating", "agent-recover", "task-106", "agent", isoHoursAgo(3.2), "operator", isoHoursAgo(3.5), null, isoHoursAgo(3.2)],
+    ["inc-403", "Archive index mismatch", "stuck_task", "medium", "open", "agent-archive", "task-102", null, null, null, isoHoursAgo(5.2), null, isoHoursAgo(5.2)],
   ];
 
   const projects: SeedProject[] = [
@@ -323,7 +398,12 @@ function seedDatabase(database: Database.Database) {
   seedTable(database, "approval", "id,task_id,agent,action_type,risk_level,reason,preview,status,created_at,decided_at", approvals);
   seedTable(database, "schedule", "id,name,agent,schedule_type,schedule,enabled,last_run,next_run,fail_count,last_error", schedules);
   seedTable(database, "event_log", "id,timestamp,source,agent,severity,event_type,message,task_id,incident_id", events);
-  seedTable(database, "incident", "id,title,type,severity,status,related_agent,related_task,created_at,resolved_at", incidents);
+  seedTable(
+    database,
+    "incident",
+    "id,title,type,severity,status,related_agent,related_task,owner,acknowledged_at,acknowledged_by,created_at,resolved_at,updated_at",
+    incidents,
+  );
   seedTable(database, "audit_log", "id,actor,action,target_type,target_id,result,timestamp", audit);
   seedTable(database, "project", "id,name,description,owner_agent,priority,progress,status,last_updated", projects);
   seedTable(database, "team_member", "id,name,title,lead,location,status,focus", team);
@@ -400,6 +480,7 @@ export function getDb() {
   db.pragma("journal_mode = WAL");
   createTables(db);
   ensurePhaseFourSchema(db);
+  ensurePhaseSevenSchema(db);
   seedDatabase(db);
   cleanupPhaseOneSeedData(db);
   db.prepare("DELETE FROM connector_snapshot WHERE expires_at <= ?").run(new Date().toISOString());

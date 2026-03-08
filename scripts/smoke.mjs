@@ -28,6 +28,11 @@ async function postJson(pathname, body) {
   return response.json();
 }
 
+async function getJson(pathname) {
+  const response = await expectOk(pathname);
+  return response.json();
+}
+
 async function checkSse() {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 4000);
@@ -87,7 +92,42 @@ await expectOk("/api/reports/ops-summary/export?format=json");
 await expectTextIncludes("/api/reports/ops-summary/export?format=md&locale=zh-Hant", "# 營運摘要");
 await expectTextIncludes("/api/reports/incidents/export?format=md&locale=en", "# Incident Report");
 await expectTextIncludes("/api/reports/actions/export?format=md&locale=zh-Hant", "# 操作紀錄匯出");
+const incidents = await getJson("/api/incidents");
+const incidentId = incidents[0]?.id;
+if (!incidentId) {
+  throw new Error("No incidents available for workflow smoke");
+}
+await postJson(`/api/incidents/${incidentId}/actions`, { action: "acknowledge" });
+await postJson(`/api/incidents/${incidentId}/actions`, { action: "set_owner", owner: "operator" });
+await postJson(`/api/incidents/${incidentId}/actions`, {
+  action: "add_note",
+  note: "Smoke note: workflow persistence verified.",
+  noteType: "observation",
+});
+await postJson(`/api/incidents/${incidentId}/actions`, { action: "set_status", status: "investigating" });
+const incidentReport = await getJson(`/api/reports/incidents/export?format=json&incidentId=${encodeURIComponent(incidentId)}`);
+const exportedIncident = incidentReport.incidents?.[0];
+if (!exportedIncident) {
+  throw new Error("Incident export did not return the target incident");
+}
+if (!exportedIncident.acknowledged) {
+  throw new Error("Incident acknowledgement did not persist");
+}
+if (exportedIncident.owner !== "operator") {
+  throw new Error("Incident owner did not persist");
+}
+if (!Array.isArray(exportedIncident.notes) || !exportedIncident.notes.some((note) => note.body.includes("Smoke note"))) {
+  throw new Error("Incident notes were not exported");
+}
+if (!Array.isArray(exportedIncident.timeline) || exportedIncident.timeline.length === 0) {
+  throw new Error("Incident timeline was not exported");
+}
+await expectTextIncludes(
+  `/api/reports/incidents/export?format=md&locale=en&incidentId=${encodeURIComponent(incidentId)}`,
+  "### Export Summary",
+);
 await postJson("/api/refresh", { scope: "actions" });
+await postJson("/api/refresh", { scope: "incidents" });
 await postJson("/api/refresh", { scope: "logs" });
 await postJson("/api/refresh", { scope: "scheduler" });
 await checkSse();

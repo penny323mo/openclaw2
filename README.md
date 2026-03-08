@@ -125,6 +125,27 @@ Local-first mission control dashboard for monitoring, control, approvals, schedu
   - localized freshness summaries, control mode labels, and source-truth summaries
 - Hardened SSE behavior so `/api/events` emits an immediate connection event before slower snapshot work completes
 
+## Phase 7 upgrades
+
+- Added practical git/versioning discipline without rebuilding the project:
+  - initialized git in-place for this repo during Phase 7
+  - captured the pre-Phase 7 baseline as tag `phase-6-baseline`
+  - documented the working version/tag convention in `docs/versioning.md`
+  - added an operator rollback guide in `docs/rollback-guide.md`
+  - added a running phase log in `docs/phase-log.md`
+- Productized the incident workflow while preserving the existing route/layout structure:
+  - incident acknowledgement without forcing resolution
+  - lightweight incident ownership (`operator`, `agent`, or free-text)
+  - structured incident notes persisted in SQLite
+  - compact incident timeline combining creation, logs, actions, recovery attempts, workflow changes, and notes
+  - practical lifecycle support: `Open`, `Acknowledged`, `Investigating`, `Mitigated`, `Resolved`
+  - richer incident export with owner, acknowledgement, notes, timeline, linked actions, recovery attempts, source-truth summary, and freshness summary
+- Refined heavier local-data paths:
+  - file-level log parsing cache reuses unchanged log reads until file size/mtime changes
+  - incident workflow data is indexed once per refresh window and reused by `/incidents` and export routes
+  - `/api/refresh` now supports incident-scoped refresh so incident workflows can refresh without broader invalidation
+  - lightweight diagnostics are available through the connector via `getPerformanceDiagnostics()`
+
 ## Source truth model
 
 The connector now exposes structured truth metadata for major modules. Each module can declare:
@@ -235,6 +256,14 @@ Phase 6 smoke also checks:
 - refresh route success for representative scopes
 - SSE emits an immediate `data:` chunk
 
+Phase 7 smoke also checks:
+
+- incident acknowledgement
+- incident ownership persistence
+- incident notes persistence
+- incident export workflow metadata
+- incident-scoped refresh
+
 Phase 5 report smoke target:
 
 ```bash
@@ -256,6 +285,18 @@ curl -I "http://127.0.0.1:3000/api/reports/phase5/export?format=md"
 11. Inspect indexed memory and docs from `/memory` and `/docs`.
 12. Work recovery flows from `/incidents`.
 13. Use `/projects`, `/team`, and `/office` for grouped operational context.
+
+## Versioning And Rollback
+
+- Current package version: `0.7.0-beta`
+- Baseline tag captured before Phase 7 changes: `phase-6-baseline`
+- Latest handoff doc: `docs/handoff-phase7.md`
+- Phase and release discipline:
+  - `docs/current-status.md` points to the active phase and handoff
+  - `docs/handoff-phaseX.md` captures what changed in each completed phase
+  - `docs/phase-log.md` acts as the lightweight changelog/phase log
+  - `docs/versioning.md` defines the tag/version convention
+  - `docs/rollback-guide.md` documents how to inspect, roll back, and verify
 
 ## Local data directories
 
