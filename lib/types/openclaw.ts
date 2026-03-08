@@ -1,0 +1,475 @@
+export type AgentStatus = "online" | "idle" | "paused" | "offline" | "degraded";
+export type TaskStatus =
+  | "backlog"
+  | "in_progress"
+  | "waiting_approval"
+  | "blocked"
+  | "done"
+  | "failed";
+export type RiskLevel = "low" | "medium" | "high" | "critical";
+export type ApprovalStatus = "pending" | "approved" | "rejected";
+export type IncidentStatus = "open" | "monitoring" | "resolved";
+export type IncidentSeverity = "low" | "medium" | "high" | "critical";
+export type Severity = "info" | "warning" | "error" | "critical";
+export type SourceType =
+  | "gateway_api"
+  | "local_endpoint"
+  | "config_file"
+  | "log_derived"
+  | "session_derived"
+  | "dashboard_overlay"
+  | "fallback_sample"
+  | "composite";
+export type TruthConfidence = "high" | "medium" | "derived" | "overlay";
+export type ControlMode = "native" | "semi-native" | "overlay";
+export type ActionStatus = "attempted" | "blocked" | "approved" | "rejected" | "completed" | "failed";
+export type ModuleKey =
+  | "system"
+  | "agents"
+  | "tasks"
+  | "scheduler"
+  | "logs"
+  | "incidents"
+  | "approvals"
+  | "recovery"
+  | "actions"
+  | "memory"
+  | "docs"
+  | "team";
+export type SourceTruthStatus = "integrated" | "fallback" | "probed_unusable" | "auth_required" | "sample_only";
+
+export type TruthMeta = {
+  label: string;
+  sourceType: SourceType;
+  path: string;
+  authoritative: boolean;
+  fallback: boolean;
+  updateCadence: string | null;
+  updatedAt: string | null;
+  confidence: TruthConfidence;
+  status?: SourceTruthStatus;
+  note?: string | null;
+};
+
+export type CacheHitState = "hit" | "miss";
+export type CacheOrigin = "memory" | "sqlite" | "live";
+export type CacheDeliveryState = "live" | "cached" | "stale-while-revalidate";
+export type SnapshotState = CacheDeliveryState | "fallback";
+
+export type CacheDiagnostics = {
+  cacheKey: string;
+  cacheState: CacheHitState;
+  origin: CacheOrigin;
+  deliveryState: CacheDeliveryState;
+  backgroundRefresh: boolean;
+  refreshable: boolean;
+  lastSnapshotAt: string | null;
+  lastSuccessfulRefreshAt: string | null;
+  staleAt: string | null;
+  expiresAt: string | null;
+  ageMs: number | null;
+};
+
+export type SnapshotDiagnostics = {
+  snapshotState: SnapshotState;
+  cache: CacheDiagnostics;
+  warning: {
+    thresholdMs: number;
+    stale: boolean;
+  };
+};
+
+export type ModuleSnapshot<T> = {
+  data: T;
+  meta: TruthMeta;
+  fieldTruth?: SnapshotFieldTruth;
+  diagnostics?: SnapshotDiagnostics;
+};
+
+export type SourceTruthField = {
+  field: string;
+  meta: TruthMeta;
+};
+
+export type FieldTruthMap = Record<string, TruthMeta>;
+
+export type SnapshotFieldTruth = {
+  global?: FieldTruthMap;
+  byId?: Record<string, FieldTruthMap>;
+};
+
+export type SourceTruthModule = {
+  module: ModuleKey;
+  meta: TruthMeta;
+  fields: SourceTruthField[];
+};
+
+export type EndpointProbe = {
+  id: string;
+  url: string;
+  statusCode: number | null;
+  ok: boolean;
+  contentType: string | null;
+  summary: string;
+  authRequired: boolean;
+  usable: boolean;
+  integrated: boolean;
+  updatedAt: string;
+};
+
+export type ControlActionResult<T = unknown> = {
+  ok: boolean;
+  action: string;
+  targetType: string;
+  targetId: string;
+  message: string;
+  nativeControl: boolean;
+  overlay: boolean;
+  controlMode: ControlMode;
+  sourcePath?: string | null;
+  blockingReason?: string | null;
+  status?: ActionStatus;
+  auditId?: string | null;
+  controlExplanation?: string | null;
+  controlEvidence?: string[];
+  data?: T;
+};
+
+export type Agent = {
+  id: string;
+  name: string;
+  role: string;
+  model: string;
+  machine: string;
+  permissions: string;
+  status: AgentStatus;
+  last_active: string;
+  heartbeat_at: string;
+};
+
+export type Task = {
+  id: string;
+  title: string;
+  description: string;
+  created_by: string;
+  assigned_agent: string | null;
+  status: TaskStatus;
+  priority: number;
+  risk_level: RiskLevel;
+  requires_approval: number;
+  retry_count: number;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+  project_id: string | null;
+};
+
+export type Approval = {
+  id: string;
+  task_id: string | null;
+  agent: string;
+  action_type: string;
+  risk_level: RiskLevel;
+  reason: string;
+  preview: string;
+  status: ApprovalStatus;
+  created_at: string;
+  decided_at: string | null;
+};
+
+export type Schedule = {
+  id: string;
+  name: string;
+  agent: string;
+  schedule_type: string;
+  schedule: string;
+  enabled: number;
+  last_run: string | null;
+  next_run: string | null;
+  fail_count: number;
+  last_error: string | null;
+};
+
+export type EventLog = {
+  id: string;
+  timestamp: string;
+  source: string;
+  agent: string | null;
+  severity: Severity;
+  event_type: string;
+  message: string;
+  task_id: string | null;
+  incident_id: string | null;
+};
+
+export type Incident = {
+  id: string;
+  title: string;
+  type: string;
+  severity: IncidentSeverity;
+  status: IncidentStatus;
+  related_agent: string | null;
+  related_task: string | null;
+  created_at: string;
+  resolved_at: string | null;
+};
+
+export type AuditLog = {
+  id: string;
+  actor: string;
+  action: string;
+  target_type: string;
+  target_id: string;
+  target_label?: string | null;
+  result: string;
+  status?: ActionStatus;
+  control_mode?: ControlMode;
+  source_path?: string | null;
+  blocking_reason?: string | null;
+  details?: string | null;
+  timestamp: string;
+};
+
+export type Project = {
+  id: string;
+  name: string;
+  description: string;
+  owner_agent: string;
+  priority: number;
+  progress: number;
+  status: string;
+  last_updated: string;
+};
+
+export type MemoryIndex = {
+  id: string;
+  path: string;
+  kind: string;
+  title: string;
+  modified_at: string;
+  size: number;
+  word_count: number;
+};
+
+export type DocIndex = {
+  id: string;
+  path: string;
+  file_type: string;
+  title: string;
+  tags: string;
+  modified_at: string;
+  size: number;
+  word_count: number;
+};
+
+export type TeamMember = {
+  id: string;
+  name: string;
+  title: string;
+  lead: string | null;
+  location: string;
+  status: string;
+  focus: string;
+};
+
+export type ControlState = {
+  readOnly: boolean;
+  safeMode: boolean;
+  systemPaused: boolean;
+  gatewayOnline: boolean;
+  updatedAt: string;
+};
+
+export type SystemStatus = {
+  gatewayOnline: boolean;
+  gatewayRuntime?: {
+    serviceState: string | null;
+    serviceLoaded: boolean | null;
+    pid: number | null;
+    rpcOk: boolean | null;
+    port: number | null;
+    portStatus: string | null;
+    healthOk: boolean | null;
+  };
+  connectedAgents: number;
+  activeTasks: number;
+  queuedTasks: number;
+  pendingApprovals: number;
+  activeIncidents: number;
+  errorCount24h: number;
+  lastHeartbeat: string | null;
+  readOnly: boolean;
+  safeMode: boolean;
+  systemPaused: boolean;
+  failedTasks: number;
+};
+
+export type SystemMetricsSnapshot = {
+  gatewayOnline: TruthMeta;
+  connectedAgents: TruthMeta;
+  pendingApprovals: TruthMeta;
+  activeIncidents: TruthMeta;
+  activeTasks: TruthMeta;
+  heartbeat: TruthMeta;
+  safeMode: TruthMeta;
+  readOnly: TruthMeta;
+};
+
+export type SystemSnapshot = ModuleSnapshot<SystemStatus> & {
+  probes: EndpointProbe[];
+  metrics: SystemMetricsSnapshot;
+};
+
+export type RecoveryAction = {
+  id: string;
+  label: string;
+  description: string;
+  risk: RiskLevel;
+  controlMode: ControlMode;
+  sourcePath: string | null;
+  kind: "check" | "action";
+  readOnly: boolean;
+  endpoint?: string | null;
+  body?: Record<string, unknown>;
+  href?: string | null;
+  blockingReason?: string | null;
+};
+
+export type ControlCapability = {
+  id: string;
+  label: string;
+  description: string;
+  explanation: string;
+  controlMode: ControlMode;
+  targetType: string;
+  action: string;
+  available: boolean;
+  sourcePath: string | null;
+  blockingReason: string | null;
+  risk: RiskLevel;
+  evidence: string[];
+  verifiedAt: string | null;
+};
+
+export type NativeDiscoveryStatus = "ok" | "partial" | "unavailable";
+
+export type NativeDiscoveryItem = {
+  id: string;
+  label: string;
+  category: "gateway" | "system" | "scheduler" | "approvals" | "agents";
+  command: string;
+  controlMode: ControlMode;
+  available: boolean;
+  status: NativeDiscoveryStatus;
+  sourcePath: string | null;
+  note: string;
+  details?: Record<string, string | number | boolean | null>;
+};
+
+export type NativeControlDiscovery = {
+  cliVersion: string | null;
+  discoveredAt: string;
+  items: NativeDiscoveryItem[];
+};
+
+export type RunbookStep = {
+  id: string;
+  title: string;
+  detail: string;
+  readOnly: boolean;
+  risk: RiskLevel;
+  controlMode: ControlMode;
+  actionId?: string | null;
+};
+
+export type RunbookLink = {
+  label: string;
+  href: string;
+};
+
+export type Runbook = {
+  id: string;
+  title: string;
+  slug: string;
+  condition: string;
+  severity: RiskLevel;
+  summary: string;
+  triggerActive: boolean;
+  triggerReason: string;
+  steps: RunbookStep[];
+  actions: RecoveryAction[];
+  relatedLinks: RunbookLink[];
+  sourcePath: string | null;
+};
+
+export type RecoveryHistoryEntry = {
+  id: string;
+  runbook_id: string;
+  action_id: string;
+  actor: string;
+  target_type: string;
+  target_id: string;
+  target_label: string | null;
+  control_mode: ControlMode;
+  result: string;
+  status: ActionStatus;
+  source_path: string | null;
+  timestamp: string;
+};
+
+export type FilePreview = {
+  path: string;
+  title: string;
+  content: string;
+  html: string;
+  meta: Record<string, string | number>;
+};
+
+export type LogFilters = {
+  severity?: string;
+  source?: string;
+  agent?: string;
+  query?: string;
+};
+
+export type ActionHistoryFilters = {
+  action?: string;
+  status?: ActionStatus | "";
+  target?: string;
+  controlMode?: ControlMode | "";
+  since?: string;
+};
+
+export type SearchResult = {
+  id: string;
+  type: "agent" | "task" | "approval" | "incident" | "memory" | "doc" | "project";
+  title: string;
+  subtitle: string;
+  href: string;
+};
+
+export type PhaseReport = {
+  generatedAt: string;
+  system: SystemStatus;
+  modules: Array<{
+    module: ModuleKey;
+    sourceType: SourceType;
+    fallback: boolean;
+    confidence: TruthConfidence;
+    updatedAt: string | null;
+  }>;
+  nativeDiscovery: NativeControlDiscovery;
+  actions: {
+    total: number;
+    blocked: number;
+    failed: number;
+    byMode: Record<ControlMode, number>;
+    recent: AuditLog[];
+  };
+  recovery: {
+    activeRunbooks: number;
+    totalRunbooks: number;
+    recent: RecoveryHistoryEntry[];
+  };
+  limitations: string[];
+};
