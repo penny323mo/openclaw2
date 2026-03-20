@@ -1,8 +1,10 @@
 import { ActionButton } from "@/components/shared/action-button";
+import { ActionHints } from "@/components/shared/action-hints";
 import { Badge } from "@/components/shared/badge";
 import { EmptyState } from "@/components/shared/empty-state";
 import { PageHeader } from "@/components/shared/page-header";
 import { Panel } from "@/components/shared/panel";
+import { getActionMeta } from "@/lib/actions/registry";
 import { labelApprovalStatus, labelRisk } from "@/lib/i18n/labels";
 import { getServerTranslator } from "@/lib/i18n/server";
 import { getApprovals } from "@/lib/openclaw/connector";
@@ -49,9 +51,15 @@ export default async function ApprovalsPage() {
                     <p className="mt-2 text-sm text-white">{new Date(approval.created_at).toLocaleString()}</p>
                   </div>
                   {approval.status === "pending" ? (
-                    <div className="flex flex-wrap gap-2">
-                      <ActionButton endpoint={`/api/approvals/${approval.id}/actions`} label={t("actions.approve")} body={{ action: "approve" }} risk="medium" />
-                      <ActionButton endpoint={`/api/approvals/${approval.id}/actions`} label={t("actions.reject")} body={{ action: "reject" }} risk="low" tone="danger" />
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap gap-2">
+                        <ActionButton endpoint={`/api/approvals/${approval.id}/actions`} label={t("actions.approve")} body={{ action: "approve" }} risk="medium" actionKey={`/api/approvals/${approval.id}/actions:${approval.id}:approve`} sourcePath="/approvals" />
+                        <ActionButton endpoint={`/api/approvals/${approval.id}/actions`} label={t("actions.reject")} body={{ action: "reject" }} risk="low" tone="danger" actionKey={`/api/approvals/${approval.id}/actions:${approval.id}:reject`} sourcePath="/approvals" />
+                      </div>
+                      {(() => {
+                        const approveMeta = getActionMeta("approve_request");
+                        return approveMeta ? <ActionHints meta={approveMeta} t={t} compact /> : null;
+                      })()}
                     </div>
                   ) : null}
                 </div>

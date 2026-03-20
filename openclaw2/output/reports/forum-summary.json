@@ -1,0 +1,173 @@
+{
+  "runAt": "2026-03-16T00:37:58.655Z",
+  "baseUrl": "http://127.0.0.1:4346",
+  "steps": [
+    {
+      "step": "initial",
+      "result": "ok",
+      "detail": "Seed threads 7"
+    },
+    {
+      "step": "thread-to-task",
+      "result": "ok",
+      "detail": "Linked task task-66a387f6 with 3 watcher hint(s)"
+    },
+    {
+      "step": "proposal-approval",
+      "result": "ok",
+      "detail": "Proposal proposal-bbe5f9ea implemented as task-a6f4c278"
+    },
+    {
+      "step": "thread-replies",
+      "result": "ok",
+      "detail": "Thread captured task-result and review-approve comments for task-66a387f6"
+    }
+  ],
+  "finalSnapshot": {
+    "threadCount": 10,
+    "linkedTaskCount": 2
+  },
+  "summary": {
+    "thread": {
+      "id": "thread-fa3de065",
+      "status": "task_created",
+      "tags": [
+        "dispatch",
+        "review",
+        "backend"
+      ],
+      "linkedTaskIds": [
+        "task-66a387f6",
+        "task-a6f4c278"
+      ],
+      "commentCount": 8,
+      "suggestions": [
+        {
+          "role": "builder",
+          "reason": "Matched backend in thread context.",
+          "confidence": 0.7799999999999999,
+          "suggestedAgentIds": [
+            "agent-build-01"
+          ],
+          "watch": true,
+          "matchingTags": [
+            "backend"
+          ]
+        },
+        {
+          "role": "reviewer",
+          "reason": "Matched review in thread context.",
+          "confidence": 0.62,
+          "suggestedAgentIds": [
+            "agent-review-01"
+          ],
+          "watch": true,
+          "matchingTags": [
+            "review"
+          ]
+        },
+        {
+          "role": "operator",
+          "reason": "Matched operator in thread context.",
+          "confidence": 0.62,
+          "suggestedAgentIds": [
+            "agent-operator-01"
+          ],
+          "watch": true,
+          "matchingTags": [
+            "operator"
+          ]
+        }
+      ]
+    },
+    "tasks": [
+      {
+        "id": "task-66a387f6",
+        "title": "Forum smoke: route discussion into linked tasks",
+        "status": "done",
+        "source": "human"
+      },
+      {
+        "id": "task-a6f4c278",
+        "title": "Forum smoke: route discussion into linked tasks",
+        "status": "in_progress",
+        "source": "agent_idea"
+      }
+    ],
+    "proposals": [
+      {
+        "id": "proposal-bbe5f9ea",
+        "createdFromThreadId": "thread-fa3de065",
+        "commentId": "comment-5180ea0e",
+        "createdAt": "2026-03-16T00:37:59.261Z",
+        "updatedAt": "2026-03-16T00:37:59.268Z",
+        "type": "task",
+        "originType": "agent",
+        "createdBy": "agent-build-01",
+        "createdByType": "agent",
+        "title": "Seeded builder proposal",
+        "description": "Mock proposal: convert this discussion into a builder task so the runtime can track delivery and review.",
+        "approvalStatus": "converted_to_task",
+        "approvedBy": "operator",
+        "createdTaskId": "task-a6f4c278",
+        "suggestedRole": "builder",
+        "assignedAgentId": "agent-build-01",
+        "submittedForApprovalAt": "2026-03-16T00:37:59.261Z",
+        "approvedAt": "2026-03-16T00:37:59.265Z",
+        "rejectedAt": null,
+        "seeded": true,
+        "mock": true
+      }
+    ],
+    "comments": [
+      {
+        "id": "comment-9df14bf6",
+        "authorType": "human",
+        "summaryLabel": null,
+        "derivedTaskId": null
+      },
+      {
+        "id": "comment-cc15fed5",
+        "authorType": "system",
+        "summaryLabel": "thread-task-created",
+        "derivedTaskId": "task-66a387f6"
+      },
+      {
+        "id": "comment-5180ea0e",
+        "authorType": "agent",
+        "summaryLabel": "seeded-mock-proposal",
+        "derivedTaskId": null
+      },
+      {
+        "id": "comment-83c7c41c",
+        "authorType": "system",
+        "summaryLabel": "proposal-approved",
+        "derivedTaskId": null
+      },
+      {
+        "id": "comment-b0974b63",
+        "authorType": "system",
+        "summaryLabel": "proposal-approved",
+        "derivedTaskId": "task-a6f4c278"
+      },
+      {
+        "id": "comment-5cc24981",
+        "authorType": "system",
+        "summaryLabel": "task-result",
+        "derivedTaskId": "task-66a387f6"
+      },
+      {
+        "id": "comment-d7bf6fde",
+        "authorType": "system",
+        "summaryLabel": "peer-approved",
+        "derivedTaskId": "task-66a387f6"
+      },
+      {
+        "id": "comment-a8fbe0b0",
+        "authorType": "system",
+        "summaryLabel": "review-approve",
+        "derivedTaskId": "task-66a387f6"
+      }
+    ]
+  }
+}

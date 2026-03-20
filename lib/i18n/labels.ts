@@ -1,10 +1,13 @@
 import type { Translator } from "@/lib/i18n";
+import { getActionMeta, getAllActionMeta, resolveDisabledReason } from "@/lib/actions/registry";
+import type { ActionContext, ActionEntityType } from "@/lib/actions/registry";
 import type {
   ActionStatus,
   AgentStatus,
   ApprovalStatus,
   ControlMode,
   IncidentStatus,
+  OfficePresenceStatus,
   RiskLevel,
   Severity,
   SourceTruthStatus,
@@ -17,6 +20,10 @@ export function labelTaskStatus(t: Translator, status: TaskStatus) {
 
 export function labelAgentStatus(t: Translator, status: AgentStatus) {
   return t(`enum.agentStatus.${status}`);
+}
+
+export function labelOfficePresenceStatus(t: Translator, status: OfficePresenceStatus) {
+  return t(`office.status.${status}`);
 }
 
 export function labelApprovalStatus(t: Translator, status: ApprovalStatus) {
@@ -56,27 +63,58 @@ export function labelActionStatus(t: Translator, status: ActionStatus) {
 }
 
 export function labelActionName(t: Translator, action: string) {
-  const map: Record<string, string> = {
-    ping_agent: "actions.ping",
-    pause_agent: "actions.pause",
-    run_doctor: "actions.runDoctor",
-    restart_gateway: "actions.restartGateway",
-    rerun_task: "actions.rerun",
-    kill_task: "actions.kill",
-    approve_request: "actions.approve",
-    reject_request: "actions.reject",
-    run_job_now: "actions.runNow",
-    toggle_job: "actions.toggleSchedule",
-    pause_system: "actions.pauseSystem",
-    resolve_incident: "actions.resolve",
-    acknowledge_incident: "actions.acknowledge",
-    set_incident_owner: "actions.setOwner",
-    add_incident_note: "actions.addNote",
-    set_incident_status: "actions.updateStatus",
-    assign_task: "actions.assign",
-    update_task_status: "actions.moveTask",
-    create_task: "actions.createTask",
-    set_control_state: "actions.setControlState",
+  const meta = getActionMeta(action);
+  if (meta) {
+    return t(meta.labelKey);
+  }
+  return action.replaceAll("_", " ");
+}
+
+export function labelActionDescription(t: Translator, action: string): string | null {
+  const meta = getActionMeta(action);
+  return meta?.descriptionKey ? t(meta.descriptionKey) : null;
+}
+
+export type ActionCatalogEntry = {
+  key: string;
+  label: string;
+  description: string;
+  entityType: ActionEntityType;
+  risk: RiskLevel;
+  idempotent: boolean;
+  repeatable: boolean;
+  requiresConfirmation: boolean;
+  allowedInSafeMode: boolean;
+  tone: "default" | "danger";
+  /** Resolved i18n string if the action is currently disabled, or null */
+  disabledReason: string | null;
+  /** Raw i18n key for the disabled reason (for debug visibility) */
+  disabledReasonKey: string | null;
+};
+
+/** Returns all registered action keys with their resolved label, description, and policy state. */
+export function getActionCatalog(t: Translator, ctx?: ActionContext): ActionCatalogEntry[] {
+  const effectiveCtx: ActionContext = ctx ?? {
+    safeMode: false,
+    readOnly: false,
+    userRole: "operator",
+    environment: "local",
   };
-  return map[action] ? t(map[action]) : action.replaceAll("_", " ");
+  return getAllActionMeta().map((meta) => {
+    const reasonKey = resolveDisabledReason(meta, effectiveCtx);
+    return {
+      key: meta.key,
+      label: t(meta.labelKey),
+      description: t(meta.descriptionKey),
+      entityType: meta.entityType,
+      risk: meta.risk,
+      idempotent: meta.idempotent,
+      repeatable: meta.repeatable,
+      requiresConfirmation: meta.requiresConfirmation,
+      allowedInSafeMode: meta.allowedInSafeMode,
+      tone: meta.tone,
+      disabledReason: reasonKey ? t(reasonKey) : null,
+      disabledReasonKey: reasonKey,
+    };
+  });
 }

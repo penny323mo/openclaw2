@@ -1,4 +1,6 @@
 import Link from "next/link";
+import { BroadcastMessageForm } from "@/components/agents/broadcast-message-form";
+import { SendMessageForm } from "@/components/agents/send-message-form";
 import { ActionButton } from "@/components/shared/action-button";
 import { Badge } from "@/components/shared/badge";
 import { ControlModeBadge } from "@/components/shared/control-mode-badge";
@@ -25,6 +27,7 @@ export default async function AgentsPage({
   const pingMainCapability = capabilities.find((entry) => entry.id === "ping_main_agent");
   const pingAgentCapability = capabilities.find((entry) => entry.id === "ping_agent");
   const pauseAgentCapability = capabilities.find((entry) => entry.id === "pause_agent");
+  const agentTurnCapability = capabilities.find((entry) => entry.id === "main_agent_turn");
 
   const currentTaskByAgent = new Map(
     tasks.filter((task) => task.assigned_agent).map((task) => [task.assigned_agent as string, task]),
@@ -128,6 +131,32 @@ export default async function AgentsPage({
             );
           })}
         </div>
+      )}
+
+      {agents.length > 0 && (
+        <Panel>
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center gap-3">
+              <p className="text-xs uppercase tracking-[0.18em] text-muted">{t("agentMessage.panelTitle")}</p>
+              {agentTurnCapability ? <ControlModeBadge mode={agentTurnCapability.controlMode} /> : null}
+            </div>
+            <p className="text-sm text-soft">{t("agentMessage.panelDescription")}</p>
+            <SendMessageForm agents={agents.map((a) => ({ id: a.id, name: a.name }))} />
+          </div>
+        </Panel>
+      )}
+
+      {agents.length > 1 && (
+        <Panel>
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center gap-3">
+              <p className="text-xs uppercase tracking-[0.18em] text-muted">{t("broadcast.panelTitle")}</p>
+              {agentTurnCapability ? <ControlModeBadge mode={agentTurnCapability.controlMode} /> : null}
+            </div>
+            <p className="text-sm text-soft">{t("broadcast.panelDescription")}</p>
+            <BroadcastMessageForm agents={agents.map((a) => ({ id: a.id, name: a.name }))} />
+          </div>
+        </Panel>
       )}
     </div>
   );

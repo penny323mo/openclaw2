@@ -236,6 +236,22 @@ export async function refreshCachedValue<T>(key: string, window: CacheWindow, co
   };
 }
 
+export function peekCacheDiagnostics(key: string) {
+  const cached = getUsableEnvelope<unknown>(key);
+  if (!cached) {
+    return null;
+  }
+
+  const stale = new Date(cached.envelope.staleAt).getTime() <= nowMs();
+  return buildDiagnostics({
+    key,
+    envelope: cached.envelope,
+    origin: cached.origin,
+    cacheState: "hit",
+    deliveryState: stale ? "stale-while-revalidate" : "cached",
+  });
+}
+
 export function invalidateCachedKeys(prefixes: string[]) {
   if (prefixes.length === 0) {
     return;

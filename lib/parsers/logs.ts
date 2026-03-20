@@ -5,6 +5,7 @@ import { LOGS_DIR, OPENCLAW_LOGS_DIR } from "@/lib/store/constants";
 import type { EventLog, Severity } from "@/lib/types/openclaw";
 
 const MAX_LINES_PER_FILE = 600;
+const MAX_TAIL_BYTES = 256 * 1024;
 const parsedFileCache = new Map<string, { signature: string; entries: EventLog[] }>();
 
 function parseSeverity(input: string | undefined, fallback: Severity = "info"): Severity {
@@ -29,8 +30,29 @@ function safeReadLines(filePath: string) {
     return [] as string[];
   }
 
-  return fs
-    .readFileSync(filePath, "utf8")
+  const stat = fs.statSync(filePath);
+  let content = "";
+
+  if (stat.size > MAX_TAIL_BYTES) {
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const length = Math.min(stat.size, MAX_TAIL_BYTES);
+      const start = Math.max(stat.size - length, 0);
+      const buffer = Buffer.alloc(length);
+      fs.readSync(fd, buffer, 0, length, start);
+      content = buffer.toString("utf8");
+      const firstNewline = content.indexOf("\n");
+      if (firstNewline >= 0) {
+        content = content.slice(firstNewline + 1);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } else {
+    content = fs.readFileSync(filePath, "utf8");
+  }
+
+  return content
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean)

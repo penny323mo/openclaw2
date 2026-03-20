@@ -1,0 +1,9 @@
+{
+  "title": "Recovery Action Map",
+  "tags": ["recovery", "operations", "runbook"],
+  "actions": [
+    { "id": "restart_gateway", "risk": "critical" },
+    { "id": "run_doctor", "risk": "medium" },
+    { "id": "rerun_task", "risk": "medium" }
+  ]
+}

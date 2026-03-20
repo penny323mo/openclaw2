@@ -2,11 +2,12 @@
 
 import Link from "next/link";
 import { useDeferredValue, useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useTransition } from "react";
 import { ActionButton } from "@/components/shared/action-button";
 import { Badge } from "@/components/shared/badge";
 import { useControlState } from "@/components/dashboard/control-state-provider";
+import { DisplayModeToggle } from "@/components/dashboard/display-mode-toggle";
 import { LanguageSwitcher } from "@/components/i18n/language-switcher";
 import { useI18n } from "@/components/i18n/language-provider";
 import type { SearchResult } from "@/lib/types/openclaw";
@@ -55,10 +56,13 @@ function ModeToggle({
 }
 
 export function TopBar() {
+  const pathname = usePathname();
   const { state, updateState } = useControlState();
   const { t } = useI18n();
   const [query, setQuery] = useState("");
-  const deferredQuery = useDeferredValue(query);
+  const [resultScope, setResultScope] = useState(pathname);
+  const scopedQuery = resultScope === pathname ? query : "";
+  const deferredQuery = useDeferredValue(scopedQuery);
   const [results, setResults] = useState<SearchResult[]>([]);
 
   useEffect(() => {
@@ -69,30 +73,39 @@ export function TopBar() {
     const controller = new AbortController();
     fetch(`/api/search?q=${encodeURIComponent(deferredQuery)}`, { signal: controller.signal })
       .then((response) => response.json())
-      .then((payload) => setResults(payload.results ?? []))
+      .then((payload) => {
+        setResultScope(pathname);
+        setResults(payload.results ?? []);
+      })
       .catch(() => undefined);
 
     return () => controller.abort();
-  }, [deferredQuery]);
+  }, [deferredQuery, pathname]);
 
   return (
-    <header className="panel relative flex flex-col gap-4 p-4">
+    <header className="panel relative z-20 flex flex-col gap-4 p-4">
       <div className="flex flex-col gap-4 2xl:flex-row 2xl:items-center 2xl:justify-between">
         <div className="relative max-w-xl flex-1">
           <input
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            value={scopedQuery}
+            onChange={(event) => {
+              setResultScope(pathname);
+              setQuery(event.target.value);
+            }}
             placeholder={t("topbar.searchPlaceholder")}
             className="w-full rounded-full border border-white/12 bg-black/20 px-5 py-3 text-sm text-white outline-none ring-0 placeholder:text-muted focus:border-cyan-400/30"
           />
-          {results.length > 0 ? (
+          {scopedQuery.trim().length > 0 && results.length > 0 ? (
             <div className="absolute left-0 right-0 top-[calc(100%+0.75rem)] z-20 rounded-3xl border border-white/10 bg-[#09131b]/98 p-3 shadow-2xl backdrop-blur">
               <div className="space-y-2">
                 {results.map((result) => (
                   <Link
                     key={`${result.type}-${result.id}`}
                     href={result.href}
-                    onClick={() => setQuery("")}
+                    onClick={() => {
+                      setQuery("");
+                      setResults([]);
+                    }}
                     className="flex items-center justify-between rounded-2xl border border-transparent bg-white/4 px-4 py-3 transition hover:border-white/10 hover:bg-white/8"
                   >
                     <div>
@@ -108,6 +121,7 @@ export function TopBar() {
         </div>
 
         <div className="flex flex-wrap gap-2">
+          <DisplayModeToggle refreshOnChange compact className="min-w-[12rem]" />
           <LanguageSwitcher />
           <ModeToggle labelKey="mode.readOnly" enabled={state.readOnly} payload="readOnly" />
           <ModeToggle labelKey="mode.safeMode" enabled={state.safeMode} payload="safeMode" />

@@ -1,0 +1,87 @@
+{
+  "runAt": "2026-03-16T00:37:03.015Z",
+  "baseUrl": "http://127.0.0.1:4370",
+  "steps": [
+    {
+      "step": "adapter-enabled",
+      "result": "ok",
+      "detail": "Adapter is enabled with file transport."
+    },
+    {
+      "step": "worker-mappings",
+      "result": "ok",
+      "detail": "5 worker mappings configured."
+    },
+    {
+      "step": "task-created",
+      "result": "ok",
+      "detail": "Task task-e7d05525 created and queued."
+    },
+    {
+      "step": "work-item-published",
+      "result": "ok",
+      "detail": "Work item published by adapter."
+    },
+    {
+      "step": "work-item-verified",
+      "result": "ok",
+      "detail": "Work item wi-0496c964 verified."
+    },
+    {
+      "step": "claim-event-written",
+      "result": "ok",
+      "detail": "Claim event written to queue."
+    },
+    {
+      "step": "task-claimed",
+      "result": "ok",
+      "detail": "Task claimed via OpenClaw adapter."
+    },
+    {
+      "step": "task-state-claimed",
+      "result": "ok",
+      "detail": "Task is claimed with execution_plane origin."
+    },
+    {
+      "step": "worker-in-bridge",
+      "result": "ok",
+      "detail": "Adapter worker worker-64225df7 visible in execution bridge."
+    },
+    {
+      "step": "task-started",
+      "result": "ok",
+      "detail": "Task moved to in_progress after start event."
+    },
+    {
+      "step": "heartbeat-processed",
+      "result": "ok",
+      "detail": "Heartbeat processed by adapter."
+    },
+    {
+      "step": "result-submitted",
+      "result": "ok",
+      "detail": "Task moved to submitted_for_peer_review after result."
+    },
+    {
+      "step": "result-verified",
+      "result": "ok",
+      "detail": "Result result-d8ed2af3 verified."
+    },
+    {
+      "step": "audit-trail-complete",
+      "result": "ok",
+      "detail": "Adapter audit trail has 8 entries."
+    },
+    {
+      "step": "worker-source-label",
+      "result": "ok",
+      "detail": "Worker source correctly labeled as OpenClaw adapter."
+    },
+    {
+      "step": "i18n-parity",
+      "result": "ok",
+      "detail": "i18n key parity verified between en and zh-TW."
+    }
+  ],
+  "result": "pass"
+}

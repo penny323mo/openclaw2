@@ -1,0 +1,8 @@
+Audit Template
+Tags: audit, compliance
+
+- Actor
+- Action
+- Target
+- Result
+- Timestamp

@@ -1,0 +1,73 @@
+{
+  "runAt": "2026-03-16T00:38:42.021Z",
+  "baseUrl": "http://127.0.0.1:4352",
+  "steps": [
+    {
+      "step": "server-started",
+      "result": "ok",
+      "detail": "Isolated server started with agent loop enabled."
+    },
+    {
+      "step": "consultation-thread-created",
+      "result": "ok",
+      "detail": "Thread thread-6ba1f316 created."
+    },
+    {
+      "step": "agent-consultation-reply",
+      "result": "ok",
+      "detail": "Agent agent-review-01 replied to consultation."
+    },
+    {
+      "step": "work-thread-matured",
+      "result": "ok",
+      "detail": "Thread thread-8f0bd4bd has 3+ human comments."
+    },
+    {
+      "step": "agent-proposal-created",
+      "result": "ok",
+      "detail": "Agent proposed \"Implement discussed improvement\" (proposal-9db05b73)."
+    },
+    {
+      "step": "proposal-approved-converted",
+      "result": "ok",
+      "detail": "Proposal converted to task task-3f5bc454."
+    },
+    {
+      "step": "agent-task-claimed",
+      "result": "ok",
+      "detail": "Task task-3f5bc454 claimed by agent-build-01."
+    },
+    {
+      "step": "task-validated",
+      "result": "ok",
+      "detail": "Task task-3f5bc454 reached status ready_for_human_review."
+    },
+    {
+      "step": "agent-actions-verified",
+      "result": "ok",
+      "detail": "3 agent actions recorded. Types: forum_reply, proposal_created"
+    },
+    {
+      "step": "i18n-parity",
+      "result": "ok",
+      "detail": "English and zh-TW dictionaries share the same keyset."
+    },
+    {
+      "step": "i18n-agent-labels",
+      "result": "ok",
+      "detail": "Agent activity labels render correctly in both languages."
+    }
+  ],
+  "finalSnapshot": {
+    "agentLoopEnabled": false,
+    "lastTickAt": "2026-03-16T00:39:09.327Z",
+    "totalActions": 3,
+    "actionTypes": [
+      "forum_reply",
+      "proposal_created"
+    ],
+    "validationReports": 0,
+    "taskId": "task-3f5bc454",
+    "taskStatus": "ready_for_human_review"
+  }
+}

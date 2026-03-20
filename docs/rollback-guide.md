@@ -13,7 +13,7 @@
 ## Identify A Stable Baseline
 
 - Pre-Phase 7 stable baseline: `phase-6-baseline`
-- Current verified Phase 7 baseline: `v0.7.0-beta`
+- Latest tagged rollback anchor: `v0.7.0-beta`
 - List available rollback anchors:
   - `git tag --list`
 
@@ -32,7 +32,7 @@
 
 - `git switch -c codex/rollback-phase6 phase-6-baseline`
 
-### Return To The Current Phase 7 State
+### Return To The Latest Tagged Baseline
 
 - `git switch main`
 - `git reset --hard v0.7.0-beta`

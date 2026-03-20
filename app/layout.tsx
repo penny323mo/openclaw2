@@ -1,8 +1,7 @@
-import type { Metadata } from "next";
 import { IBM_Plex_Mono, IBM_Plex_Sans, Orbitron } from "next/font/google";
 import { LanguageProvider } from "@/components/i18n/language-provider";
 import { getCurrentLocale } from "@/lib/i18n/server";
-import { localeToHtmlLang } from "@/lib/i18n";
+import { createTranslator, localeToHtmlLang } from "@/lib/i18n";
 import "./globals.css";
 
 const bodyFont = IBM_Plex_Sans({
@@ -23,10 +22,15 @@ const monoFont = IBM_Plex_Mono({
   weight: ["400", "500", "600"],
 });
 
-export const metadata: Metadata = {
-  title: "OpenClaw Ops Console",
-  description: "Local-first mission control dashboard for monitoring and controlling OpenClaw.",
-};
+export async function generateMetadata() {
+  const locale = await getCurrentLocale();
+  const t = createTranslator(locale);
+
+  return {
+    title: t("app.title"),
+    description: t("app.description"),
+  };
+}
 
 export default async function RootLayout({
   children,

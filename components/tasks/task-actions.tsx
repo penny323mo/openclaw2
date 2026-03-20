@@ -4,8 +4,11 @@ import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
 import { useActionNotice } from "@/components/dashboard/action-notice-provider";
 import { ActionButton } from "@/components/shared/action-button";
+import { ActionHints } from "@/components/shared/action-hints";
 import { useControlState } from "@/components/dashboard/control-state-provider";
 import { useI18n } from "@/components/i18n/language-provider";
+import { useSnapshotDispatch } from "@/components/dashboard/snapshot-store-provider";
+import { getActionMeta } from "@/lib/actions/registry";
 import type { ControlActionResult, TaskStatus } from "@/lib/types/openclaw";
 
 export function TaskActions({
@@ -23,6 +26,7 @@ export function TaskActions({
   const { state } = useControlState();
   const { pushNotice, pushResult } = useActionNotice();
   const { t } = useI18n();
+  const dispatch = useSnapshotDispatch();
   const [selectedStatus, setSelectedStatus] = useState(currentStatus);
   const [selectedAgent, setSelectedAgent] = useState(currentAgent ?? "");
   const [pending, startTransition] = useTransition();
@@ -31,18 +35,19 @@ export function TaskActions({
     const response = await fetch(`/api/tasks/${taskId}/actions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, _uiSource: "/tasks" }),
     });
-    const payload = await response.json();
+    const payload = await response.json().catch(() => null);
     if (response.ok) {
       if (payload && typeof payload === "object" && "ok" in payload) {
         pushResult(payload as ControlActionResult);
       }
       router.refresh();
-      return;
+      return { ok: true };
     }
-    pushNotice({ title: t("actionResult.blocked"), detail: payload.error ?? "Unable to update task", tone: "danger" });
-    window.alert(payload.error ?? "Unable to update task");
+    const message = payload && typeof payload === "object" && "error" in payload ? String(payload.error) : t("actionResult.failed");
+    pushNotice({ title: t("actionResult.failed"), detail: message, tone: "danger" });
+    return { ok: false };
   }
 
   return (
@@ -67,7 +72,33 @@ export function TaskActions({
           className="rounded-full border border-white/12 bg-white/5 px-3 py-2 text-xs font-semibold uppercase tracking-[0.16em] text-soft disabled:opacity-45"
           onClick={() => {
             startTransition(async () => {
-              await send({ action: "status", status: selectedStatus });
+              const prevStatus = currentStatus;
+
+              // Optimistic: update store immediately
+              dispatch({
+                type: "PATCH",
+                module: "tasks",
+                entityId: taskId,
+                fields: {
+                  status: selectedStatus,
+                  updated_at: new Date().toISOString(),
+                },
+              });
+
+              const result = await send({ action: "status", status: selectedStatus });
+
+              // Rollback on failure
+              if (!result.ok) {
+                dispatch({
+                  type: "PATCH",
+                  module: "tasks",
+                  entityId: taskId,
+                  fields: {
+                    status: prevStatus,
+                    updated_at: new Date().toISOString(),
+                  },
+                });
+              }
             });
           }}
         >
@@ -103,9 +134,29 @@ export function TaskActions({
         </button>
       </div>
 
-      <div className="flex flex-wrap gap-2">
-        <ActionButton endpoint={`/api/tasks/${taskId}/actions`} label={t("actions.rerun")} body={{ action: "rerun" }} risk="medium" />
-        <ActionButton endpoint={`/api/tasks/${taskId}/actions`} label={t("actions.kill")} body={{ action: "kill" }} risk="high" tone="danger" />
+      <div className="space-y-2">
+        <div className="flex flex-wrap gap-2">
+          {currentAgent && (
+            <ActionButton
+              endpoint={`/api/tasks/${taskId}/actions`}
+              label={t("actions.dispatchTask")}
+              body={{ action: "dispatch" }}
+              risk="medium"
+              actionKey={`/api/tasks/${taskId}/actions:${taskId}:dispatch`}
+              sourcePath="/tasks"
+              confirm={t("task.dispatchConfirm")}
+            />
+          )}
+          <ActionButton endpoint={`/api/tasks/${taskId}/actions`} label={t("actions.rerun")} body={{ action: "rerun" }} risk="medium" actionKey={`/api/tasks/${taskId}/actions:${taskId}:rerun`} sourcePath="/tasks" />
+          {(currentStatus === "queued" || currentStatus === "running") && (
+            <ActionButton endpoint={`/api/tasks/${taskId}/actions`} label={t("actions.recoverTask")} body={{ action: "recover" }} risk="medium" tone="danger" actionKey={`/api/tasks/${taskId}/actions:${taskId}:recover`} sourcePath="/tasks" confirm={t("task.recoverConfirm")} />
+          )}
+          <ActionButton endpoint={`/api/tasks/${taskId}/actions`} label={t("actions.kill")} body={{ action: "kill" }} risk="high" tone="danger" actionKey={`/api/tasks/${taskId}/actions:${taskId}:kill`} sourcePath="/tasks" confirm={t("actionResult.confirmHighRisk")} />
+        </div>
+        {(() => {
+          const killMeta = getActionMeta("kill_task");
+          return killMeta ? <ActionHints meta={killMeta} t={t} compact /> : null;
+        })()}
       </div>
     </div>
   );

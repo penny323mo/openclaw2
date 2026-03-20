@@ -1,0 +1,84 @@
+{
+  "runAt": "2026-03-16T00:38:31.399Z",
+  "checks": [
+    {
+      "name": "config-overrides",
+      "result": "ok",
+      "detail": "Config accepted live mode, mock fallback, and OPENCLAW_STATE_PATH override."
+    },
+    {
+      "name": "live-fallback",
+      "result": "ok",
+      "detail": "Live mode fell back to mock with connection connected."
+    },
+    {
+      "name": "probe-write-denied",
+      "result": "ok",
+      "detail": "Probe mode denied writes gracefully with outcome unsupported."
+    },
+    {
+      "name": "live-dispatch-fallback",
+      "result": "ok",
+      "detail": "Live write dispatch fell back to mock and returned delivered."
+    },
+    {
+      "name": "live-strict",
+      "result": "ok",
+      "detail": "Strict live mode stayed in live with disconnected connection state."
+    },
+    {
+      "name": "live-dispatch-strict",
+      "result": "ok",
+      "detail": "Strict live dispatch failed closed with outcome unavailable."
+    }
+  ],
+  "status": {
+    "fallback": {
+      "requestedMode": "live",
+      "activeMode": "mock",
+      "fallbackMode": "mock",
+      "isFallback": true,
+      "syncState": "ok",
+      "connection": "connected",
+      "lastError": "spawn definitely-missing-openclaw ENOENT"
+    },
+    "strict": {
+      "requestedMode": "live",
+      "activeMode": "live",
+      "fallbackMode": null,
+      "isFallback": false,
+      "syncState": "error",
+      "connection": "disconnected",
+      "lastError": "spawn definitely-missing-openclaw ENOENT"
+    }
+  },
+  "dispatch": {
+    "probe": {
+      "requestedMode": "probe",
+      "activeMode": "probe",
+      "fallbackMode": null,
+      "isFallback": false,
+      "outcome": "unsupported",
+      "transport": "probe-read-only",
+      "reason": "Probe mode is read-only; assignment dispatch is intentionally disabled."
+    },
+    "fallback": {
+      "requestedMode": "live",
+      "activeMode": "mock",
+      "fallbackMode": "mock",
+      "isFallback": true,
+      "outcome": "delivered",
+      "transport": "mock-loopback",
+      "reason": null
+    },
+    "strict": {
+      "requestedMode": "live",
+      "activeMode": "live",
+      "fallbackMode": null,
+      "isFallback": false,
+      "outcome": "unavailable",
+      "transport": "none",
+      "reason": "Live mode has no write transport configured. Set OPENCLAW_LIVE_DISPATCH_URL or OPENCLAW_LIVE_DISPATCH_QUEUE_DIR."
+    }
+  }
+}

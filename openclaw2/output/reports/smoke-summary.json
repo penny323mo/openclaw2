@@ -1,0 +1,86 @@
+{
+  "runAt": "2026-03-16T00:37:14.360Z",
+  "baseUrl": "http://127.0.0.1:4342",
+  "useExistingServer": false,
+  "steps": [
+    {
+      "step": "server",
+      "result": "started",
+      "detail": "Isolated mock server started on http://127.0.0.1:4342"
+    },
+    {
+      "step": "initial-snapshot",
+      "result": "ok",
+      "detail": "Queued 3, review 1, mode mock"
+    },
+    {
+      "step": "self-claim",
+      "result": "ok",
+      "detail": "Approved Smoke: validate self-claim lifecycle"
+    },
+    {
+      "step": "force-assign-dispatch",
+      "result": "ok",
+      "detail": "Bridge delivered via mock-loopback"
+    },
+    {
+      "step": "revision-follow-up",
+      "result": "ok",
+      "detail": "Follow-up queued as task-f331c47c"
+    },
+    {
+      "step": "idea-agent",
+      "result": "created",
+      "detail": "Idea task created (task-f525a98e)"
+    },
+    {
+      "step": "backlog-sweep",
+      "result": "ok",
+      "detail": "Scheduled Resolve blocker: Reconnect gateway mirror stream"
+    }
+  ],
+  "finalSnapshot": {
+    "openClaw": {
+      "requestedMode": "mock",
+      "activeMode": "mock",
+      "connection": "degraded",
+      "syncState": "degraded",
+      "isFallback": false,
+      "writeCapability": "available",
+      "lastDispatch": {
+        "taskId": "task-552ce0b0",
+        "agentId": "agent-build-01",
+        "outcome": "delivered",
+        "completedAt": "2026-03-16T00:37:28.593Z",
+        "transport": "mock-loopback",
+        "requestedMode": "mock",
+        "activeMode": "mock",
+        "fallbackMode": null,
+        "isFallback": false,
+        "reason": null
+      }
+    },
+    "summary": {
+      "activeAgents": 0,
+      "queuedTasks": 3,
+      "executingTasks": 0,
+      "claimedTasks": 0,
+      "pendingReview": 4,
+      "peerValidationQueue": 0,
+      "todoPool": 3,
+      "openProposals": 1,
+      "blockedItems": 1,
+      "failedItems": 0,
+      "humanDirectives": 1,
+      "agentIdeas": 2,
+      "scheduledWork": 3,
+      "approvedToday": 1,
+      "unavailableAgents": 0,
+      "degradedAgents": 0,
+      "agentLoopActions": 0,
+      "registeredWorkers": 0,
+      "activeWorkers": 0,
+      "staleWorkers": 0
+    }
+  }
+}

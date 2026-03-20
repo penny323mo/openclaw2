@@ -2,10 +2,14 @@
 
 ## Version
 
-- `0.7.0-beta`
-- Current state: Phase 7 complete
-- Latest handoff: `docs/handoff-phase7.md`
-- Git baseline captured before Phase 7 changes: `phase-6-baseline`
+- `0.15.0-beta`
+- Current state: Phase 15 Office home and Lite / Dev dual mode verified
+- Current documented baseline marker: `phase-15-beta-baseline`
+- Latest handoff: `docs/handoff-phase15.md`
+- Prior git rollback anchors still available:
+  - `phase-14-beta-baseline`
+  - `phase-6-baseline`
+  - `v0.7.0-beta`
 
 ## Completed Phases
 
@@ -14,8 +18,17 @@
 - Phase 3: source truth, bilingual UI, basic enforcement, audit, real local data
 - Phase 4: native control classification, recovery center, field-level truth, hardened action history
 - Phase 5: snapshot/cache layer, background refresh, report export, deeper native control discovery
-- Phase 6: observability polish, refresh rails, deeper native evidence, and bilingual report productization
-- Phase 7: git/versioning discipline, incident workflow productization, and heavier-data performance refinement
+- Phase 6: observability polish, refresh rails, deeper native evidence, bilingual report productization
+- Phase 7: git/versioning discipline, incident workflow productization, heavier-data performance refinement
+- Phase 8: native control deepening, incident packaging/handoff, performance second pass
+- Phase 9: native control second deepening, operator ergonomics, source-truth heavy-path optimization
+- Phase 10: office prototype, presence visualization, quick inspection, bilingual office hardening
+- Phase 11: navigation hardening, UI simplification, office control-room rework
+- Phase 11 hotfix: local dev chunk-load recovery verification and Turbopack stale-chunk documentation
+- Phase 12: pixel office visual layer, agent avatars, zone scene upgrade, in-place Office polish
+- Phase 13: office coordination layer, refined presence semantics, operational filters, daily-use Office entrypoint polish
+- Phase 14: beta baseline lock, support bundle export, and release-readiness / recovery documentation
+- Phase 15: Office home default landing, persisted Lite / Dev display modes, and lighter daily-use information hierarchy
 
 ## Core Data Sources
 
@@ -37,12 +50,15 @@
 - doctor
 - cron run-now
 - cron enable/disable
+- cron create/remove
+- cron run-history inspection
 - approval policy snapshot / replace hooks
 - gateway probe inspection
 
 ### Semi-native
 
 - ping main agent
+- ping configured non-main agent (direct-turn wake path)
 - main heartbeat run-now
 - main heartbeat enable/disable
 - heartbeat last-event inspection
@@ -51,11 +67,61 @@
 
 ### Overlay
 
-- non-main agent ping
 - agent pause
 - task rerun / kill / assign / status move
 - approval decisions
 - incident acknowledge / owner / notes / lifecycle transitions / resolve
+- pause system
+- read-only / safe mode toggles
+
+## Phase 15 Deliverables
+
+- Promoted `/office` to the effective home screen:
+  - `/` now lands on `/office`
+  - sidebar still preserves direct access to every operational route
+  - Office now sits at the top of navigation as the primary command-center entry
+- Added a shared persisted dashboard display mode:
+  - `Lite` for low-noise daily monitoring
+  - `Dev` for fuller truth, debug, and operational detail
+  - mode persists in cookie + `localStorage` and survives navigation / reload
+- Rebalanced Office for home-screen use without rebuilding the product:
+  - Lite keeps the scene-first map central, trims top controls, simplifies inspect, and surfaces urgent agents to click first
+  - Dev keeps richer inspect detail, fuller truth/freshness/confidence context, and broader action/link disclosure
+  - both modes continue using real connector-derived data, existing safe actions, and bilingual labels
+- Applied low-risk lighter-density behavior on selected heavy routes:
+  - `/system`
+  - `/actions`
+  - `/incidents`
+  - `/source-truth`
+  - snapshot cache diagnostics now stay out of Lite unless the user switches to Dev
+- Updated docs and smoke coverage for the new Office-home flow and mode-aware rendering
+
+## Locked Beta Baseline
+
+### Stable for daily use
+
+- `/system`
+- `/source-truth`
+- `/actions`
+- `/incidents`
+- `/recovery`
+- `/scheduler`
+- `/logs`
+- `/office`
+- existing incident packaging, incident handoff, ops summary, action export, recovery export, and capability export flows
+
+### Intentionally beta
+
+- Office remains a truthful derived coordination snapshot rather than a streaming world-state model.
+- The current baseline uses a documented release marker instead of adding a new git tag from a dirty working tree.
+- Advanced scheduler/task/approval mutation surfaces remain intentionally constrained until stronger verified native controls exist.
+
+### Overlay-only
+
+- agent pause
+- task rerun / kill / assign / status move
+- approval decisions
+- incident acknowledgement / owner / notes / lifecycle transitions / resolve
 - pause system
 - read-only / safe mode toggles
 
@@ -67,46 +133,48 @@
 - `/actions`
 - `/agents`
 - `/tasks`
+- `/approvals`
 - `/scheduler`
 - `/logs`
 - `/incidents`
-
-## Phase 7 Deliverables
-
-- Git initialized in-place with a clean baseline tag: `phase-6-baseline`
-- Practical versioning/rollback docs added:
-  - `docs/versioning.md`
-  - `docs/rollback-guide.md`
-  - `docs/phase-log.md`
-- Incident workflow now supports:
-  - acknowledge without resolving
-  - owner assignment / reassignment
-  - structured persistent notes
-  - lifecycle transitions: `open`, `acknowledged`, `investigating`, `mitigated`, `resolved`
-  - compact incident timeline composed from workflow events, logs, action history, and recovery attempts
-  - richer incident export metadata
-- Performance refinements now include:
-  - file-level log parsing reuse keyed by file mtime/size
-  - cached incident workflow indexing reused by `/incidents` and incident export
-  - incident-scoped refresh through `/api/refresh`
-  - connector performance diagnostics via `getPerformanceDiagnostics()`
+- `/office`
+- `/api/reports/support-bundle/export`
 
 ## Known Limitations
 
-- Non-main agent ping is still overlay-only.
-- Task rerun/kill are still overlay-only and do not map to a verified native task lifecycle command.
-- Approval decisioning is still dashboard-managed even though native approval policy inspection is available.
-- `system` remains a composite operational view over native and overlay sources.
-- Cold `/source-truth` refresh and native CLI discovery are still the heaviest refresh paths.
+- Agent pause remains overlay-only.
+- Task rerun and kill remain overlay-only because no verified native task lifecycle command has been discovered.
+- Approval decisions remain dashboard-managed even though native approval policy inspection and replacement hooks exist.
+- Scheduler edit remains discoverable natively but is not wired to a dashboard mutation form.
+- `system` remains a composite operational view over native, semi-native, and overlay sources.
+- Cold `/source-truth` refresh remains the heaviest fan-out path because runtime probes still need fresh evidence.
+- Office remains a derived operational snapshot, not a live simulation.
+- In local `next dev` with Turbopack, stale browser requests for obsolete chunk hashes can still surface as `ChunkLoadError` until `.next` is deleted and the dev server is restarted cleanly.
+
+## Release Readiness Snapshot
+
+- build passes
+- smoke passes
+- `/` lands on `/office`
+- Lite / Dev toggle persists
+- critical routes render
+- Office works
+- incidents/actions/source-truth render
+- export routes work, including support bundle export
+- language switching works
+- sidebar/navigation remain stable
+- known limitations are documented
 
 ## Handoff Convention
 
 - After each completed phase, add a new handoff file at `docs/handoff-phaseX.md`.
-- Keep `docs/current-status.md` updated to point to the latest handoff file and acceptance snapshot.
-- Keep git baselines aligned with documented phases in `docs/versioning.md` and `docs/phase-log.md`.
+- Keep `docs/current-status.md` updated to point to the latest handoff file and locked baseline state.
+- Keep git/versioning notes aligned in `docs/versioning.md` and `docs/phase-log.md`.
 
 ## Last Verified
 
 - `npm run lint`
 - `npm run build`
 - `npm run verify:smoke`
+- Production-route verification for `/`, `/office`, `/system`, `/source-truth`, `/actions`, and `/incidents`
+- Support bundle export verified in markdown and JSON

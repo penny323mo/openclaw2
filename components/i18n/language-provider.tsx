@@ -29,8 +29,9 @@ export function LanguageProvider({
   children: React.ReactNode;
 }) {
   const router = useRouter();
-  const [locale, setLocaleState] = useState<Locale>(initialLocale);
+  const [optimisticLocale, setOptimisticLocale] = useState<Locale | null>(null);
   const [pending, startTransition] = useTransition();
+  const locale = pending ? optimisticLocale ?? initialLocale : initialLocale;
   const t = createTranslator(locale);
 
   useEffect(() => {
@@ -41,7 +42,10 @@ export function LanguageProvider({
 
   function setLocale(nextLocale: Locale) {
     const normalized = normalizeLocale(nextLocale);
-    setLocaleState(normalized);
+    window.localStorage.setItem(LOCALE_COOKIE, normalized);
+    document.cookie = `${LOCALE_COOKIE}=${normalized}; path=/; max-age=31536000; samesite=lax`;
+    document.documentElement.lang = normalized;
+    setOptimisticLocale(normalized);
     startTransition(() => {
       router.refresh();
     });

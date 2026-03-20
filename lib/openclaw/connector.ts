@@ -1,6 +1,7 @@
 import "server-only";
 import crypto from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, execFile } from "node:child_process";
+import { promisify } from "node:util";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,10 +12,12 @@ import {
   getCachedValueSyncWithDiagnostics,
   getCachedValueWithDiagnostics,
   invalidateCachedKeys,
+  peekCacheDiagnostics,
 } from "@/lib/openclaw/cache";
 import { formatFreshness } from "@/lib/openclaw/truth";
 import { renderPreview } from "@/lib/parsers/files";
 import { readLogFiles } from "@/lib/parsers/logs";
+import { normalizeExecutionOutput } from "@/lib/parsers/execution";
 import {
   DB_PATH,
   DOCS_DIR,
@@ -25,14 +28,20 @@ import {
   OPENCLAW_CRON_PATH,
   OPENCLAW_DIR,
   OPENCLAW_LOGS_DIR,
+  ROOT_DIR,
 } from "@/lib/store/constants";
 import type {
   Agent,
   ActionHistoryFilters,
   ActionStatus,
   Approval,
+  AuditEvent,
+  AuditEventType,
   AuditLog,
   CacheDiagnostics,
+  ControlCapabilityBundle,
+  ControlCapabilityCompactGroup,
+  ControlCapabilityCompactItem,
   ControlCapability,
   ControlMode,
   ControlState,
@@ -53,25 +62,50 @@ import type {
   NativeDiscoveryStatus,
   Project,
   PhaseReport,
+  BaselineMetadata,
+  BaselineReadinessItem,
   RecoveryAction,
   RecoveryHistoryEntry,
   RiskLevel,
   Runbook,
   Schedule,
+  ScheduleRunHistoryEntry,
   SearchResult,
+  SavedFilterRecord,
+  SavedFilterScope,
   Severity,
   IncidentTimelineEvent,
   IncidentTimelineEventType,
+  IncidentHandoffSummary,
+  IncidentPackage,
+  IncidentPackageBundle,
+  IncidentRecommendedStep,
+  IncidentControlNote,
+  OfficeActionSummary,
+  AgentOfficeState,
+  OfficeIncidentSummary,
+  OfficePresenceStatus,
+  OfficeSnapshot,
+  OfficeTaskSummary,
+  OfficeZone,
+  OfficeZoneId,
+  SourceTruthBundle,
   SnapshotDiagnostics,
+  SnapshotFreshnessSummary,
   SnapshotFieldTruth,
   SourceTruthModule,
   SystemStatus,
   SystemSnapshot,
+  SupportBundleReport,
   Task,
+  TaskExecution,
+  TaskExecutionStatus,
   TaskStatus,
   TeamMember,
+  TriagePreset,
   TruthMeta,
 } from "@/lib/types/openclaw";
+import { checkCapabilityAlignment, deriveCapabilityFields } from "@/lib/actions/registry";
 
 type SqlParams = string | number | null | undefined;
 
@@ -149,6 +183,21 @@ type ActionDefinition = {
   controlMode: ControlMode;
   sourcePath: string | null;
   targetLabel?: string | null;
+  /** UI page path that triggered this action (for audit attribution) */
+  uiSource?: string | null;
+  /** Stable key for server-side replay protection — e.g. `approve_request:approval-201` */
+  idempotencyKey?: string | null;
+};
+
+type ActionDedupRow = {
+  idempotency_key: string;
+  action: string;
+  target_type: string;
+  target_id: string;
+  audit_id: string;
+  result_status: string;
+  result_message: string;
+  created_at: string;
 };
 
 type AuditWriteInput = {
@@ -201,11 +250,14 @@ const ROLE_BY_AGENT: Record<string, string> = {
   reviewer: "Review (inferred)",
   sprinter: "Rapid Response (inferred)",
 };
+const CORE_AGENT_IDS = ["main", "coder", "designer", "reviewer", "sprinter"] as const;
 const DOC_FILE_EXTENSIONS = new Set([".md", ".markdown", ".txt", ".json", ".jsonl", ".toml", ".yaml", ".yml", ".log"]);
 const MEMORY_FILE_EXTENSIONS = new Set([".md", ".txt", ".jsonl"]);
 const OPENCLAW_BIN = process.env.OPENCLAW_BIN ?? "openclaw";
 const CACHE_WINDOWS = {
   endpointProbes: { staleAfterMs: 15_000, expireAfterMs: 120_000 },
+  nativeDiscoveryStatic: { staleAfterMs: 15 * 60_000, expireAfterMs: 12 * 60 * 60_000 },
+  nativeDiscoveryRuntime: { staleAfterMs: 60_000, expireAfterMs: 10 * 60_000 },
   nativeDiscovery: { staleAfterMs: 60_000, expireAfterMs: 10 * 60_000 },
   agents: { staleAfterMs: 20_000, expireAfterMs: 120_000 },
   tasks: { staleAfterMs: 20_000, expireAfterMs: 120_000 },
@@ -216,17 +268,24 @@ const CACHE_WINDOWS = {
   logs: { staleAfterMs: 10_000, expireAfterMs: 60_000 },
   incidents: { staleAfterMs: 20_000, expireAfterMs: 120_000 },
   incidentWorkflow: { staleAfterMs: 20_000, expireAfterMs: 120_000 },
+  office: { staleAfterMs: 20_000, expireAfterMs: 120_000 },
   memory: { staleAfterMs: 90_000, expireAfterMs: 10 * 60_000 },
   docs: { staleAfterMs: 90_000, expireAfterMs: 10 * 60_000 },
   team: { staleAfterMs: 60_000, expireAfterMs: 10 * 60_000 },
   system: { staleAfterMs: 15_000, expireAfterMs: 90_000 },
+  capabilityBundle: { staleAfterMs: 60_000, expireAfterMs: 10 * 60_000 },
   sourceTruth: { staleAfterMs: 20_000, expireAfterMs: 120_000 },
+  sourceTruthBundle: { staleAfterMs: 20_000, expireAfterMs: 120_000 },
   runbooks: { staleAfterMs: 20_000, expireAfterMs: 120_000 },
   report: { staleAfterMs: 30_000, expireAfterMs: 5 * 60_000 },
+  incidentPackage: { staleAfterMs: 60_000, expireAfterMs: 10 * 60_000 },
+  incidentHandoff: { staleAfterMs: 60_000, expireAfterMs: 10 * 60_000 },
 } as const;
 
 const CACHE_PREFIX = {
   endpointProbes: "snapshot:endpoint-probes",
+  nativeDiscoveryStatic: "snapshot:native-discovery-static",
+  nativeDiscoveryRuntime: "snapshot:native-discovery-runtime",
   nativeDiscovery: "snapshot:native-discovery",
   agents: "snapshot:agents",
   tasks: "snapshot:tasks",
@@ -237,13 +296,18 @@ const CACHE_PREFIX = {
   logs: "snapshot:logs",
   incidents: "snapshot:incidents",
   incidentWorkflow: "snapshot:incident-workflow",
+  office: "snapshot:office",
   memory: "snapshot:memory",
   docs: "snapshot:docs",
   team: "snapshot:team",
   system: "snapshot:system",
+  capabilityBundle: "snapshot:capability-bundle",
   sourceTruth: "snapshot:source-truth",
+  sourceTruthBundle: "snapshot:source-truth-bundle",
   runbooks: "snapshot:runbooks",
   report: "snapshot:report",
+  incidentPackage: "snapshot:incident-package",
+  incidentHandoff: "snapshot:incident-handoff",
 } as const;
 
 const STALE_THRESHOLDS = {
@@ -254,11 +318,34 @@ const STALE_THRESHOLDS = {
   logs: 30_000,
   incidents: 60_000,
   incidentWorkflow: 60_000,
+  office: 60_000,
   scheduler: 60_000,
   endpointProbes: 20_000,
   nativeDiscovery: 120_000,
+  capabilityBundle: 5 * 60_000,
   report: 5 * 60_000,
+  sourceTruthBundle: 120_000,
+  incidentPackage: 5 * 60_000,
+  incidentHandoff: 5 * 60_000,
 } as const;
+
+const APP_PACKAGE = parseJsonFile<{ version?: string }>(path.join(ROOT_DIR, "package.json"), {});
+const CURRENT_APP_VERSION = APP_PACKAGE.version ?? "0.15.0-beta";
+const CURRENT_PHASE = "Phase 15";
+const BASELINE_MARKER = "phase-15-beta-baseline";
+const RELEASE_MARKER = `${CURRENT_APP_VERSION} (${BASELINE_MARKER})`;
+const LATEST_HANDOFF_DOC = "docs/handoff-phase15.md";
+const LAST_VERIFIED_BUILD = "Phase 15 acceptance checks (`npm run lint`, `npm run build`, `npm run verify:smoke`)";
+const KNOWN_LIMITATIONS = [
+  "Non-main agent pause remains overlay-only.",
+  "Task rerun and kill remain overlay-only because no verified native task lifecycle command has been discovered.",
+  "Approval decisions remain dashboard-managed even though native approval policy inspection and replacement hooks exist.",
+  "Scheduler edit remains discoverable natively but is not wired to a dashboard mutation form.",
+  "System status remains a composed operational view over native, semi-native, and overlay inputs.",
+  "Cold /source-truth refresh remains the heaviest fan-out path because runtime probes still need fresh evidence.",
+  "Office remains a truthful derived operational snapshot rather than a streaming world-state model.",
+  "In local next dev with Turbopack, stale chunk requests can still surface as ChunkLoadError until `.next` is cleared and the dev server is restarted cleanly.",
+] as const;
 
 function uid(prefix: string) {
   return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
@@ -308,12 +395,17 @@ function invalidateOperationalSnapshots(prefixes: string[]) {
   invalidateCachedKeys([
     ...prefixes,
     CACHE_PREFIX.system,
+    CACHE_PREFIX.capabilityBundle,
     CACHE_PREFIX.sourceTruth,
+    CACHE_PREFIX.sourceTruthBundle,
     CACHE_PREFIX.runbooks,
     CACHE_PREFIX.actionHistory,
     CACHE_PREFIX.recoveryHistory,
     CACHE_PREFIX.incidentWorkflow,
+    CACHE_PREFIX.office,
     CACHE_PREFIX.report,
+    CACHE_PREFIX.incidentPackage,
+    CACHE_PREFIX.incidentHandoff,
   ]);
 }
 
@@ -447,8 +539,11 @@ function buildActionResult<T>(input: {
     blockingReason: input.blockingReason ?? null,
     status: input.status ?? "completed",
     auditId: input.auditId ?? null,
+    capabilityId: capability?.id ?? null,
     controlExplanation: capability?.explanation ?? null,
+    controlLimitation: capability?.limitation ?? capability?.blockingReason ?? null,
     controlEvidence: capability?.evidence ?? [],
+    controlVerifiedAt: capability?.verifiedAt ?? null,
     data: input.data,
   };
 }
@@ -504,6 +599,103 @@ function parseJsonFile<T>(filePath: string, fallback: T): T {
 
 function exists(filePath: string) {
   return fs.existsSync(filePath);
+}
+
+function tryExec(command: string, args: string[]) {
+  try {
+    return execFileSync(command, args, {
+      cwd: ROOT_DIR,
+      stdio: ["ignore", "pipe", "ignore"],
+      encoding: "utf8",
+    }).trim();
+  } catch {
+    return null;
+  }
+}
+
+function getGitBaselineInfo() {
+  const describe = tryExec("git", ["describe", "--tags", "--always", "--match", "v*"]);
+  const head = tryExec("git", ["rev-parse", "--short", "HEAD"]);
+  const branch = tryExec("git", ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const dirty = tryExec("git", ["status", "--porcelain"]);
+  const tags = tryExec("git", ["tag", "--list"]);
+
+  return {
+    available: Boolean(describe || head || branch || tags),
+    describe,
+    head,
+    branch,
+    dirty: dirty === null ? null : dirty.length > 0,
+    tags: tags ? tags.split(/\r?\n/).filter(Boolean) : [],
+  };
+}
+
+function getBaselineMetadata(): BaselineMetadata {
+  const readinessChecklist: BaselineReadinessItem[] = [
+    { id: "build", label: "Build passes", verified: true, note: "Validated with `npm run build` before locking the beta baseline." },
+    { id: "smoke", label: "Smoke passes", verified: true, note: "Validated with `npm run verify:smoke` against the locked baseline." },
+    { id: "critical-routes", label: "Critical routes render", verified: true, note: "`/`, `/office`, `/system`, `/source-truth`, `/actions`, and `/incidents` remain in smoke coverage." },
+    { id: "office", label: "Office works", verified: true, note: "Office home landing, Lite / Dev mode, inspect flow, and bilingual render remain part of baseline verification." },
+    { id: "core-ops", label: "Incidents, actions, and source-truth render", verified: true, note: "Operational triage routes remain part of the baseline acceptance set." },
+    { id: "exports", label: "Export routes work", verified: true, note: "Existing ops, incident, recovery, capability, and support-bundle exports are verified." },
+    { id: "language", label: "Language switching works", verified: true, note: "English and Traditional Chinese remain covered by smoke and route verification." },
+    { id: "navigation", label: "Sidebar and navigation remain stable", verified: true, note: "Phase 11 navigation hardening stays part of the baseline assumptions." },
+    { id: "limitations", label: "Known limitations documented", verified: true, note: "Known beta limitations are recorded in README, current status, baseline summary, and support bundle." },
+  ];
+
+  return {
+    currentVersion: CURRENT_APP_VERSION,
+    phase: CURRENT_PHASE,
+    betaStatus: "locked",
+    baselineMarker: BASELINE_MARKER,
+    releaseMarker: RELEASE_MARKER,
+    latestHandoff: LATEST_HANDOFF_DOC,
+    lastVerifiedBuild: LAST_VERIFIED_BUILD,
+    priorBaselines: [
+      {
+        label: "phase-14-beta-baseline",
+        marker: "phase-14-beta-baseline",
+        relation: "Immediate predecessor documented baseline before Office home + Lite / Dev mode.",
+      },
+      {
+        label: "phase-6-baseline",
+        marker: "phase-6-baseline",
+        relation: "Last git rollback anchor captured before Phase 7 work began.",
+      },
+      {
+        label: "v0.7.0-beta",
+        marker: "v0.7.0-beta",
+        relation: "Last documented git release tag currently present in the repo.",
+      },
+      {
+        label: "Phase 14 verified handoff",
+        marker: "docs/handoff-phase14.md",
+        relation: "Immediate predecessor handoff that locked the beta baseline before Phase 15 home-screen rebalancing.",
+      },
+    ],
+    stableForDailyUse: [
+      "Office as the default daily home plus system, source-truth, actions, incidents, recovery, scheduler, and logs views.",
+      "Connector-backed native, semi-native, and overlay control disclosure.",
+      "Incident packaging, handoff export, recovery history, and action history flows.",
+      "Bilingual English and Traditional Chinese operator labels across the dashboard shell and key operational routes.",
+    ],
+    intentionallyBeta: [
+      "Office remains derived coordination rather than a live simulation.",
+      "Lite reductions on non-Office routes stay intentionally conservative; Office remains the main daily entrypoint.",
+      "Release locking is documented as a baseline marker instead of introducing a new hard-coded git tag from a dirty working tree.",
+      "Some advanced scheduler/task/approval controls remain intentionally constrained until stronger native surfaces are available.",
+    ],
+    overlayOnly: [
+      "Agent pause",
+      "Task rerun / kill / assign / status move",
+      "Approval decisions",
+      "Incident acknowledge / owner / notes / lifecycle transitions / resolve",
+      "Pause system",
+      "Read-only / safe mode toggles",
+    ],
+    knownLimitations: [...KNOWN_LIMITATIONS],
+    readinessChecklist,
+  };
 }
 
 function isTextFile(filePath: string, allowedExtensions: Set<string>) {
@@ -635,6 +827,32 @@ function assertActionAllowed(risk: RiskLevel) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// ActionMeta ↔ ControlCapability alignment note (Gap 5)
+//
+// Both systems describe actions but serve different purposes:
+//
+//   ActionMeta  (lib/actions/registry.ts)
+//     — UI-facing: labels, descriptions, risk, idempotency hints, tone.
+//     — Drives ActionButton, ActionHints, label resolution.
+//     — Keys must match the `action` field passed to runAuditedAction.
+//
+//   ControlCapability  (getControlCapabilityMap in this file)
+//     — Runtime-facing: native/semi-native/overlay discovery per action.
+//     — Drives source-truth matrix, evidence, and capability export.
+//     — Uses a broader ID space (e.g. "approve_decision" vs "approve_request").
+//
+// Shared fields that MUST stay aligned:
+//   • risk           — ActionMeta.risk must match ControlCapability.risk
+//   • allowedInSafeMode — ActionMeta.allowedInSafeMode must match
+//                         ControlCapability.safeToExposeInDashboard for
+//                         actions where risk >= medium
+//   • requiresConfirmation — high/critical risk actions should have this true
+//
+// When adding or modifying actions, update both systems and run the dev-time
+// validation in lib/actions/registry.ts (see AUDITED_ACTION_KEYS).
+// ---------------------------------------------------------------------------
+
 function writeRecoveryHistory(entry: Omit<RecoveryHistoryEntry, "id" | "timestamp">) {
   database()
     .prepare(
@@ -723,6 +941,43 @@ function queryMany<T>(sql: string, params: SqlParams[] = []) {
 
 function queryOne<T>(sql: string, params: SqlParams[] = []) {
   return database().prepare(sql).get(...params) as T | undefined;
+}
+
+function normalizeSavedFilterRecord(input: Record<string, unknown> | null | undefined): SavedFilterRecord {
+  return Object.fromEntries(
+    Object.entries(input ?? {})
+      .map(([key, value]) => [key, typeof value === "string" ? value.trim() : ""])
+      .filter((entry): entry is [string, string] => entry[1].length > 0),
+  );
+}
+
+export async function getLastUsedFilters(scope: SavedFilterScope): Promise<SavedFilterRecord> {
+  const row = queryOne<{ payload_json: string }>("SELECT payload_json FROM operator_preference WHERE scope = ?", [scope]);
+  if (!row?.payload_json) {
+    return {};
+  }
+
+  try {
+    return normalizeSavedFilterRecord(JSON.parse(row.payload_json) as Record<string, unknown>);
+  } catch {
+    return {};
+  }
+}
+
+export async function setLastUsedFilters(scope: SavedFilterScope, value: SavedFilterRecord) {
+  const normalized = normalizeSavedFilterRecord(value);
+  database()
+    .prepare(
+      `
+        INSERT INTO operator_preference (scope, payload_json, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(scope) DO UPDATE SET
+          payload_json = excluded.payload_json,
+          updated_at = excluded.updated_at
+      `,
+    )
+    .run(scope, JSON.stringify(normalized), timestamp());
+  return normalized;
 }
 
 function readOpenClawConfig() {
@@ -1015,8 +1270,8 @@ function upsertTaskRecord(task: Task) {
   database()
     .prepare(
       `
-        INSERT INTO task (id, title, description, created_by, assigned_agent, status, priority, risk_level, requires_approval, retry_count, last_error, created_at, updated_at, project_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO task (id, title, description, created_by, assigned_agent, status, priority, risk_level, requires_approval, retry_count, last_error, result, created_at, updated_at, project_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title,
           description = excluded.description,
@@ -1028,6 +1283,7 @@ function upsertTaskRecord(task: Task) {
           requires_approval = excluded.requires_approval,
           retry_count = excluded.retry_count,
           last_error = excluded.last_error,
+          result = excluded.result,
           updated_at = excluded.updated_at,
           project_id = excluded.project_id
       `,
@@ -1044,6 +1300,7 @@ function upsertTaskRecord(task: Task) {
       task.requires_approval,
       task.retry_count,
       task.last_error,
+      task.result ?? null,
       task.created_at,
       task.updated_at,
       task.project_id,
@@ -1213,6 +1470,10 @@ function upsertScheduleRecord(schedule: Schedule) {
       schedule.fail_count,
       schedule.last_error,
     );
+}
+
+function deleteScheduleRecord(scheduleId: string) {
+  database().prepare("DELETE FROM schedule WHERE id = ?").run(scheduleId);
 }
 
 function readRealIncidents() {
@@ -1530,6 +1791,28 @@ function runOpenClaw(args: string[]) {
   }
 }
 
+function runOpenClawJson<T>(args: string[]) {
+  return JSON.parse(runOpenClaw(args)) as T;
+}
+
+const execFileAsync = promisify(execFile);
+
+async function runOpenClawAsync(args: string[]): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync(OPENCLAW_BIN, args, {
+      encoding: "utf8",
+      timeout: 70_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    return stdout.trim();
+  } catch (error) {
+    const detail = error as { stdout?: string | Buffer; stderr?: string | Buffer; message?: string };
+    const stdout = detail.stdout ? String(detail.stdout) : "";
+    const stderr = detail.stderr ? String(detail.stderr) : "";
+    throw new Error([stderr, stdout, detail.message].filter(Boolean).join("\n").trim() || `${OPENCLAW_BIN} ${args.join(" ")} failed`);
+  }
+}
+
 function tryRunOpenClaw(args: string[]) {
   try {
     return { ok: true as const, output: runOpenClaw(args) };
@@ -1649,332 +1932,438 @@ export async function getEndpointProbes() {
   return (await getEndpointProbesSnapshot()).data;
 }
 
-function computeNativeControlDiscoverySnapshot(): ModuleSnapshot<NativeControlDiscovery> {
+function unavailableDiscoveryResult(error: string) {
+  return { ok: false as const, error };
+}
+
+function makeDiscoveryItem(input: {
+  id: string;
+  label: string;
+  category: NativeDiscoveryItem["category"];
+  command: string;
+  controlMode: ControlMode;
+  result:
+    | { ok: true; output: string; data?: unknown }
+    | { ok: false; error: string };
+  sourcePath?: string;
+  note?: string;
+  details?: NativeDiscoveryItem["details"];
+}): NativeDiscoveryItem {
+  const available = input.result.ok;
+  let status: NativeDiscoveryStatus = available ? "ok" : "unavailable";
+  if (
+    available &&
+    ((input.id === "cron_list" && Array.isArray((input.result as { data?: { jobs?: unknown[] } }).data?.jobs) && (((input.result as { data?: { jobs?: unknown[] } }).data?.jobs?.length ?? 0) === 0)) ||
+      (input.id === "gateway_health" && summarizeJsonValue((input.result as { data?: unknown }).data) === "Empty JSON object"))
+  ) {
+    status = "partial";
+  }
+
+  const note =
+    input.note ??
+    (available
+      ? summarizeJsonValue((input.result as { data?: unknown }).data) ??
+        ((input.result as { output: string }).output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)[0] ?? "Command available.")
+      : (input.result as { error: string }).error);
+
+  return {
+    id: input.id,
+    label: input.label,
+    category: input.category,
+    command: input.command,
+    controlMode: input.controlMode,
+    available,
+    status,
+    sourcePath: input.sourcePath ?? input.command,
+    note,
+    details: input.details,
+  };
+}
+
+function computeNativeStaticDiscoverySnapshot(): ModuleSnapshot<NativeControlDiscovery> {
+  const cliVersionResult = tryRunOpenClaw(["--version"]);
+  const approvalsSnapshot = tryRunOpenClawJson<Record<string, unknown>>(["approvals", "get", "--json"]);
+  const agentsList = tryRunOpenClawJson<Array<Record<string, unknown>>>(["agents", "list", "--json"]);
+  const heartbeatControls = tryRunOpenClaw(["system", "heartbeat", "--help"]);
+  const systemEvent = tryRunOpenClaw(["system", "event", "--help"]);
+  const cronRuns = tryRunOpenClaw(["cron", "runs", "--help"]);
+  const cronEdit = tryRunOpenClaw(["cron", "edit", "--help"]);
+  const cronAdd = tryRunOpenClaw(["cron", "add", "--help"]);
+  const cronRemove = tryRunOpenClaw(["cron", "rm", "--help"]);
+  const approvalAllowlist = tryRunOpenClaw(["approvals", "allowlist", "--help"]);
+  const approvalSet = tryRunOpenClaw(["approvals", "set", "--help"]);
+  const agentTurn = tryRunOpenClaw(["agent", "--help"]);
+  const agentsManage = tryRunOpenClaw(["agents", "--help"]);
+  const taskHelp = tryRunOpenClaw(["task", "--help"]);
+  const taskLifecycleSurface =
+    taskHelp.ok && !taskHelp.output.includes("Usage: openclaw [options] [command]")
+      ? taskHelp
+      : unavailableDiscoveryResult("No task lifecycle subcommand is exposed under the local OpenClaw CLI.");
+  const discoveredAt = timestamp();
+  const cliVersion = cliVersionResult.ok ? cliVersionResult.output : null;
+
+  return {
+    data: {
+      cliVersion,
+      discoveredAt,
+      items: [
+        makeDiscoveryItem({
+          id: "system_event",
+          label: "System event wake path",
+          category: "system",
+          command: `${OPENCLAW_BIN} system event --mode now --json`,
+          controlMode: "semi-native",
+          result: systemEvent,
+          note: systemEvent.ok ? "System event command is available for wake/run-now flows." : undefined,
+        }),
+        makeDiscoveryItem({
+          id: "system_heartbeat",
+          label: "Heartbeat controls",
+          category: "system",
+          command: `${OPENCLAW_BIN} system heartbeat enable|disable`,
+          controlMode: "semi-native",
+          result: heartbeatControls,
+          note: heartbeatControls.ok ? "Heartbeat enable/disable commands are available, but help exposes no per-agent selector and therefore only supports the shared default heartbeat surface." : undefined,
+          details: heartbeatControls.ok ? { perAgentSelector: false, sharedSurfaceOnly: true } : undefined,
+        }),
+        makeDiscoveryItem({
+          id: "agent_turn",
+          label: "Configured agent direct-turn surface",
+          category: "agents",
+          command: `${OPENCLAW_BIN} agent --agent <id> --message <text> --json`,
+          controlMode: "semi-native",
+          result: agentTurn,
+          note: agentTurn.ok
+            ? "The CLI can send a direct gateway-mediated turn for a configured agent; this is a heavier wake path than a lightweight ping."
+            : undefined,
+        }),
+        makeDiscoveryItem({
+          id: "agents_list",
+          label: "Configured agent registry",
+          category: "agents",
+          command: `${OPENCLAW_BIN} agents list --json`,
+          controlMode: "semi-native",
+          result: agentsList,
+          note: agentsList.ok ? `${agentsList.data.length} configured agents reported by native CLI` : undefined,
+          details: agentsList.ok
+            ? {
+                agents: agentsList.data.length,
+                mainPresent: agentsList.data.some((agent) => String(agent.id ?? "") === "main"),
+              }
+            : undefined,
+        }),
+        makeDiscoveryItem({
+          id: "agents_manage",
+          label: "Agent management surface",
+          category: "agents",
+          command: `${OPENCLAW_BIN} agents --help`,
+          controlMode: "overlay",
+          result: agentsManage,
+          note: agentsManage.ok ? "Agent add/delete/bind management exists, but help only exposes inventory and routing operations; no direct agent pause/resume command was discovered." : undefined,
+        }),
+        makeDiscoveryItem({
+          id: "approvals_snapshot",
+          label: "Native approval snapshot",
+          category: "approvals",
+          command: `${OPENCLAW_BIN} approvals get --json`,
+          controlMode: "native",
+          result: approvalsSnapshot,
+          sourcePath: approvalsSnapshot.ok
+            ? String((approvalsSnapshot.data as { path?: string } | undefined)?.path ?? `${OPENCLAW_BIN} approvals get --json`)
+            : `${OPENCLAW_BIN} approvals get --json`,
+          note: approvalsSnapshot.ok
+            ? `policy:${String((approvalsSnapshot.data.file as { defaults?: { security?: string } } | undefined)?.defaults?.security ?? "unknown")}`
+            : undefined,
+          details: approvalsSnapshot.ok
+            ? {
+                exists: Boolean((approvalsSnapshot.data as { exists?: boolean } | undefined)?.exists ?? true),
+                security: String((approvalsSnapshot.data.file as { defaults?: { security?: string } } | undefined)?.defaults?.security ?? "unknown"),
+                askMode: String((approvalsSnapshot.data.file as { defaults?: { ask?: string } } | undefined)?.defaults?.ask ?? "unknown"),
+              }
+            : undefined,
+        }),
+        makeDiscoveryItem({
+          id: "approvals_set",
+          label: "Approval policy replace hook",
+          category: "approvals",
+          command: `${OPENCLAW_BIN} approvals set --file <path>`,
+          controlMode: "native",
+          result: approvalSet,
+          note: approvalSet.ok ? "Native approval policy replacement exists, but the CLI still stops at policy-level mutation and does not expose per-request dashboard queue decisions." : undefined,
+        }),
+        makeDiscoveryItem({
+          id: "approvals_allowlist",
+          label: "Approval allowlist hooks",
+          category: "approvals",
+          command: `${OPENCLAW_BIN} approvals allowlist add|remove`,
+          controlMode: "native",
+          result: approvalAllowlist,
+          note: approvalAllowlist.ok
+            ? "Native approval allowlist editing exists for policy-level hooks, but per-request approve/reject remains outside the CLI surface here."
+            : undefined,
+        }),
+        makeDiscoveryItem({
+          id: "approval_queue_decision",
+          label: "Approval queue decision surface",
+          category: "approvals",
+          command: `${OPENCLAW_BIN} approvals approve|reject <requestId>`,
+          controlMode: "overlay",
+          result: unavailableDiscoveryResult("No per-request approval queue approve/reject command is exposed under openclaw approvals."),
+          note: "A native policy surface exists, but no native queue decision surface was found for individual requests.",
+        }),
+        makeDiscoveryItem({
+          id: "cron_edit",
+          label: "Cron mutation surface",
+          category: "scheduler",
+          command: `${OPENCLAW_BIN} cron edit <jobId>`,
+          controlMode: "native",
+          result: cronEdit,
+          note: cronEdit.ok ? "Native cron mutation commands exist for patching real scheduler jobs." : undefined,
+        }),
+        makeDiscoveryItem({
+          id: "cron_add",
+          label: "Cron job create surface",
+          category: "scheduler",
+          command: `${OPENCLAW_BIN} cron add --json`,
+          controlMode: "native",
+          result: cronAdd,
+          note: cronAdd.ok ? "Native cron job creation is available through the Gateway scheduler." : undefined,
+        }),
+        makeDiscoveryItem({
+          id: "cron_remove",
+          label: "Cron job remove surface",
+          category: "scheduler",
+          command: `${OPENCLAW_BIN} cron rm <jobId> --json`,
+          controlMode: "native",
+          result: cronRemove,
+          note: cronRemove.ok ? "Native cron job removal is available through the Gateway scheduler." : undefined,
+        }),
+        makeDiscoveryItem({
+          id: "cron_runs",
+          label: "Cron run history",
+          category: "scheduler",
+          command: `${OPENCLAW_BIN} cron runs --id <jobId> --limit 50`,
+          controlMode: "native",
+          result: cronRuns,
+          note: cronRuns.ok ? "Native cron run history is available, but the CLI requires an explicit job id for history lookup." : undefined,
+          details: cronRuns.ok ? { requiresJobId: true } : undefined,
+        }),
+        makeDiscoveryItem({
+          id: "task_lifecycle",
+          label: "Task lifecycle surface",
+          category: "tasks",
+          command: `${OPENCLAW_BIN} task <subcommand>`,
+          controlMode: "overlay",
+          result: taskLifecycleSurface,
+          note: "No native OpenClaw task rerun/kill/status lifecycle command was discovered in the local CLI; root help exposes no usable task subcommand here.",
+        }),
+      ],
+    },
+    meta: makeTruthMeta({
+      label: "Native discovery static",
+      sourceType: "composite",
+      path: `${OPENCLAW_BIN} --version + help/registry/config probes`,
+      authoritative: false,
+      fallback: !cliVersion,
+      updateCadence: "On request with bounded cache reuse",
+      updatedAt: discoveredAt,
+      confidence: cliVersion ? "high" : "derived",
+      status: cliVersion ? "integrated" : "fallback",
+      note: "Static native discovery caches CLI help and registry surfaces separately so cold source-truth views do not re-probe unchanged command menus.",
+    }),
+  };
+}
+
+function computeNativeRuntimeDiscoverySnapshot(): ModuleSnapshot<NativeControlDiscovery> {
   const cliVersionResult = tryRunOpenClaw(["--version"]);
   const gatewayStatus = tryRunOpenClawJson<Record<string, unknown>>(["gateway", "status", "--json"]);
   const gatewayHealth = tryRunOpenClawJson<Record<string, unknown>>(["gateway", "health", "--json"]);
   const gatewayProbe = tryRunOpenClawJson<Record<string, unknown>>(["gateway", "probe", "--json"]);
   const presence = tryRunOpenClawJson<Array<Record<string, unknown>>>(["system", "presence", "--json"]);
   const heartbeatLast = tryRunOpenClawJson<Record<string, unknown>>(["system", "heartbeat", "last", "--json"]);
-  const approvalsSnapshot = tryRunOpenClawJson<Record<string, unknown>>(["approvals", "get", "--json"]);
   const cronStatus = tryRunOpenClawJson<Record<string, unknown>>(["cron", "status", "--json"]);
   const cronList = tryRunOpenClawJson<{ jobs?: unknown[] }>(["cron", "list", "--json", "--all"]);
-  const agentsList = tryRunOpenClawJson<Array<Record<string, unknown>>>(["agents", "list", "--json"]);
-  const heartbeatControls = tryRunOpenClaw(["system", "heartbeat", "--help"]);
-  const systemEvent = tryRunOpenClaw(["system", "event", "--help"]);
-  const cronRuns = tryRunOpenClaw(["cron", "runs", "--help"]);
-  const cronEdit = tryRunOpenClaw(["cron", "edit", "--help"]);
-  const approvalAllowlist = tryRunOpenClaw(["approvals", "allowlist", "--help"]);
-  const approvalSet = tryRunOpenClaw(["approvals", "set", "--help"]);
-  const agentTurn = tryRunOpenClaw(["agent", "--help"]);
-  const agentsManage = tryRunOpenClaw(["agents", "--help"]);
-
-  const makeItem = (input: {
-    id: string;
-    label: string;
-    category: NativeDiscoveryItem["category"];
-    command: string;
-    controlMode: ControlMode;
-    result:
-      | { ok: true; output: string; data?: unknown }
-      | { ok: false; error: string };
-    sourcePath?: string;
-    note?: string;
-    details?: NativeDiscoveryItem["details"];
-  }): NativeDiscoveryItem => {
-    const available = input.result.ok;
-    let status: NativeDiscoveryStatus = available ? "ok" : "unavailable";
-    if (
-      available &&
-      ((input.id === "cron_list" && Array.isArray((input.result as { data?: { jobs?: unknown[] } }).data?.jobs) && (((input.result as { data?: { jobs?: unknown[] } }).data?.jobs?.length ?? 0) === 0)) ||
-        (input.id === "gateway_health" && summarizeJsonValue((input.result as { data?: unknown }).data) === "Empty JSON object"))
-    ) {
-      status = "partial";
-    }
-
-    const note =
-      input.note ??
-      (available
-        ? summarizeJsonValue((input.result as { data?: unknown }).data) ??
-          ((input.result as { output: string }).output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)[0] ?? "Command available.")
-        : (input.result as { error: string }).error);
-
-    return {
-      id: input.id,
-      label: input.label,
-      category: input.category,
-      command: input.command,
-      controlMode: input.controlMode,
-      available,
-      status,
-      sourcePath: input.sourcePath ?? input.command,
-      note,
-      details: input.details,
-    };
-  };
-
   const discoveredAt = timestamp();
-  const data: NativeControlDiscovery = {
-    cliVersion: cliVersionResult.ok ? cliVersionResult.output : null,
-    discoveredAt,
-    items: [
-      makeItem({
-        id: "gateway_status",
-        label: "Gateway runtime status",
-        category: "gateway",
-        command: `${OPENCLAW_BIN} gateway status --json`,
-        controlMode: "native",
-        result: gatewayStatus,
-        sourcePath: gatewayStatus.ok
-          ? String((gatewayStatus.data.service as { command?: { sourcePath?: string } } | undefined)?.command?.sourcePath ?? `${OPENCLAW_BIN} gateway status --json`)
-          : `${OPENCLAW_BIN} gateway status --json`,
-        note: gatewayStatus.ok
-          ? `rpc:${String((gatewayStatus.data.rpc as { ok?: boolean } | undefined)?.ok ?? false)} service:${String((gatewayStatus.data.service as { runtime?: { state?: string } } | undefined)?.runtime?.state ?? "unknown")}`
-          : undefined,
-        details: gatewayStatus.ok
-          ? {
-              rpcOk: Boolean((gatewayStatus.data.rpc as { ok?: boolean } | undefined)?.ok ?? false),
-              serviceLoaded: Boolean((gatewayStatus.data.service as { loaded?: boolean } | undefined)?.loaded ?? false),
-              serviceState: String((gatewayStatus.data.service as { runtime?: { state?: string } } | undefined)?.runtime?.state ?? "unknown"),
-              pid: Number((gatewayStatus.data.service as { runtime?: { pid?: number } } | undefined)?.runtime?.pid ?? 0) || null,
-              port: Number((gatewayStatus.data.gateway as { port?: number } | undefined)?.port ?? 0) || null,
-              portStatus: String((gatewayStatus.data.port as { status?: string } | undefined)?.status ?? "unknown"),
-            }
-          : undefined,
-      }),
-      makeItem({
-        id: "gateway_health",
-        label: "Gateway health",
-        category: "gateway",
-        command: `${OPENCLAW_BIN} gateway health --json`,
-        controlMode: "native",
-        result: gatewayHealth,
-        note: gatewayHealth.ok
-          ? `health ok:${String((gatewayHealth.data as { ok?: boolean } | undefined)?.ok ?? false)}`
-          : undefined,
-        details: gatewayHealth.ok
-          ? {
-              ok: Boolean((gatewayHealth.data as { ok?: boolean } | undefined)?.ok ?? false),
-            }
-          : undefined,
-      }),
-      makeItem({
-        id: "gateway_probe",
-        label: "Gateway probe summary",
-        category: "gateway",
-        command: `${OPENCLAW_BIN} gateway probe --json`,
-        controlMode: "native",
-        result: gatewayProbe,
-        note: gatewayProbe.ok
-          ? `targets:${Array.isArray((gatewayProbe.data as { targets?: unknown[] } | undefined)?.targets) ? (gatewayProbe.data as { targets?: unknown[] }).targets?.length ?? 0 : 0} primary:${String((gatewayProbe.data as { primaryTargetId?: string } | undefined)?.primaryTargetId ?? "unknown")}`
-          : undefined,
-        details: gatewayProbe.ok
-          ? {
-              primaryTarget: String((gatewayProbe.data as { primaryTargetId?: string } | undefined)?.primaryTargetId ?? "unknown"),
-              targets: Array.isArray((gatewayProbe.data as { targets?: unknown[] } | undefined)?.targets) ? (gatewayProbe.data as { targets?: unknown[] }).targets?.length ?? 0 : 0,
-              warnings: Array.isArray((gatewayProbe.data as { warnings?: unknown[] } | undefined)?.warnings) ? (gatewayProbe.data as { warnings?: unknown[] }).warnings?.length ?? 0 : 0,
-              presenceEntries: Array.isArray((gatewayProbe.data as { targets?: Array<{ presence?: unknown[] }> } | undefined)?.targets?.[0]?.presence)
-                ? ((gatewayProbe.data as { targets?: Array<{ presence?: unknown[] }> }).targets?.[0]?.presence?.length ?? 0)
-                : 0,
-              defaultAgentId: String(
-                (gatewayProbe.data as { targets?: Array<{ health?: { defaultAgentId?: string } }> } | undefined)?.targets?.[0]?.health?.defaultAgentId ?? "unknown",
-              ),
-            }
-          : undefined,
-      }),
-      makeItem({
-        id: "system_presence",
-        label: "System presence",
-        category: "system",
-        command: `${OPENCLAW_BIN} system presence --json`,
-        controlMode: "semi-native",
-        result: presence,
-        note: presence.ok ? `${presence.data.length} presence entries` : undefined,
-        details: presence.ok
-          ? {
-              entries: presence.data.length,
-            }
-          : undefined,
-      }),
-      makeItem({
-        id: "system_event",
-        label: "System event wake path",
-        category: "system",
-        command: `${OPENCLAW_BIN} system event --mode now --json`,
-        controlMode: "semi-native",
-        result: systemEvent,
-        note: systemEvent.ok ? "System event command is available for wake/run-now flows." : undefined,
-      }),
-      makeItem({
-        id: "system_heartbeat",
-        label: "Heartbeat controls",
-        category: "system",
-        command: `${OPENCLAW_BIN} system heartbeat enable|disable`,
-        controlMode: "semi-native",
-        result: heartbeatControls,
-        note: heartbeatControls.ok ? "Heartbeat enable/disable commands are available." : undefined,
-      }),
-      makeItem({
-        id: "heartbeat_last",
-        label: "Last heartbeat event",
-        category: "system",
-        command: `${OPENCLAW_BIN} system heartbeat last --json`,
-        controlMode: "semi-native",
-        result: heartbeatLast,
-        note: heartbeatLast.ok
-          ? `status:${String((heartbeatLast.data as { status?: string } | undefined)?.status ?? "unknown")} reason:${String((heartbeatLast.data as { reason?: string } | undefined)?.reason ?? "none")}`
-          : undefined,
-        details: heartbeatLast.ok
-          ? {
-              status: String((heartbeatLast.data as { status?: string } | undefined)?.status ?? "unknown"),
-              reason: String((heartbeatLast.data as { reason?: string } | undefined)?.reason ?? "none"),
-              durationMs: Number((heartbeatLast.data as { durationMs?: number } | undefined)?.durationMs ?? 0) || null,
-            }
-          : undefined,
-      }),
-      makeItem({
-        id: "agent_turn",
-        label: "Main agent turn surface",
-        category: "agents",
-        command: `${OPENCLAW_BIN} agent --agent main --message <text> --json`,
-        controlMode: "semi-native",
-        result: agentTurn,
-        note: agentTurn.ok ? "The CLI can send a direct main-agent turn via the gateway, but the dashboard does not use it as a lightweight ping." : undefined,
-      }),
-      makeItem({
-        id: "agents_list",
-        label: "Configured agent registry",
-        category: "agents",
-        command: `${OPENCLAW_BIN} agents list --json`,
-        controlMode: "semi-native",
-        result: agentsList,
-        note: agentsList.ok ? `${agentsList.data.length} configured agents reported by native CLI` : undefined,
-        details: agentsList.ok
-          ? {
-              agents: agentsList.data.length,
-              mainPresent: agentsList.data.some((agent) => String(agent.id ?? "") === "main"),
-            }
-          : undefined,
-      }),
-      makeItem({
-        id: "approvals_snapshot",
-        label: "Native approval snapshot",
-        category: "approvals",
-        command: `${OPENCLAW_BIN} approvals get --json`,
-        controlMode: "native",
-        result: approvalsSnapshot,
-        sourcePath: approvalsSnapshot.ok
-          ? String((approvalsSnapshot.data as { path?: string } | undefined)?.path ?? `${OPENCLAW_BIN} approvals get --json`)
-          : `${OPENCLAW_BIN} approvals get --json`,
-        note: approvalsSnapshot.ok
-          ? `policy:${String((approvalsSnapshot.data.file as { defaults?: { security?: string } } | undefined)?.defaults?.security ?? "unknown")}`
-          : undefined,
-        details: approvalsSnapshot.ok
-          ? {
-              exists: Boolean((approvalsSnapshot.data as { exists?: boolean } | undefined)?.exists ?? true),
-              security: String((approvalsSnapshot.data.file as { defaults?: { security?: string } } | undefined)?.defaults?.security ?? "unknown"),
-              askMode: String((approvalsSnapshot.data.file as { defaults?: { ask?: string } } | undefined)?.defaults?.ask ?? "unknown"),
-            }
-          : undefined,
-      }),
-      makeItem({
-        id: "approvals_set",
-        label: "Approval policy replace hook",
-        category: "approvals",
-        command: `${OPENCLAW_BIN} approvals set --file <path>`,
-        controlMode: "native",
-        result: approvalSet,
-        note: approvalSet.ok ? "Native approval policy replacement exists, but per-request dashboard decisions still remain overlay-managed." : undefined,
-      }),
-      makeItem({
-        id: "approvals_allowlist",
-        label: "Approval allowlist hooks",
-        category: "approvals",
-        command: `${OPENCLAW_BIN} approvals allowlist add|remove`,
-        controlMode: "native",
-        result: approvalAllowlist,
-        note: approvalAllowlist.ok ? "Native approval allowlist editing exists for policy-level hooks, but per-request approve/reject remains outside the CLI surface here." : undefined,
-      }),
-      makeItem({
-        id: "cron_status",
-        label: "Cron runtime status",
-        category: "scheduler",
-        command: `${OPENCLAW_BIN} cron status --json`,
-        controlMode: "native",
-        result: cronStatus,
-        sourcePath: cronStatus.ok
-          ? String((cronStatus.data as { storePath?: string } | undefined)?.storePath ?? `${OPENCLAW_BIN} cron status --json`)
-          : `${OPENCLAW_BIN} cron status --json`,
-        note: cronStatus.ok
-          ? `enabled:${String((cronStatus.data as { enabled?: boolean } | undefined)?.enabled ?? false)} jobs:${String((cronStatus.data as { jobs?: number } | undefined)?.jobs ?? 0)}`
-          : undefined,
-        details: cronStatus.ok
-          ? {
-              enabled: Boolean((cronStatus.data as { enabled?: boolean } | undefined)?.enabled ?? false),
-              jobs: Number((cronStatus.data as { jobs?: number } | undefined)?.jobs ?? 0),
-              nextWakeAtMs: Number((cronStatus.data as { nextWakeAtMs?: number | null } | undefined)?.nextWakeAtMs ?? 0) || null,
-            }
-          : undefined,
-      }),
-      makeItem({
-        id: "cron_list",
-        label: "Cron job list",
-        category: "scheduler",
-        command: `${OPENCLAW_BIN} cron list --json --all`,
-        controlMode: "native",
-        result: cronList,
-        note: cronList.ok ? `${cronList.data.jobs?.length ?? 0} jobs returned by runtime list` : undefined,
-        details: cronList.ok
-          ? {
-              jobs: cronList.data.jobs?.length ?? 0,
-            }
-          : undefined,
-      }),
-      makeItem({
-        id: "cron_edit",
-        label: "Cron mutation surface",
-        category: "scheduler",
-        command: `${OPENCLAW_BIN} cron edit <jobId>`,
-        controlMode: "native",
-        result: cronEdit,
-        note: cronEdit.ok ? "Native cron mutation commands exist for patching real scheduler jobs." : undefined,
-      }),
-      makeItem({
-        id: "cron_runs",
-        label: "Cron run history",
-        category: "scheduler",
-        command: `${OPENCLAW_BIN} cron runs --id <jobId> --limit 50`,
-        controlMode: "native",
-        result: cronRuns,
-        note: cronRuns.ok ? "Native cron run history is available for specific job ids." : undefined,
-      }),
-      makeItem({
-        id: "agents_manage",
-        label: "Agent management surface",
-        category: "agents",
-        command: `${OPENCLAW_BIN} agents --help`,
-        controlMode: "overlay",
-        result: agentsManage,
-        note: agentsManage.ok ? "Agent add/delete/bind management exists, but no direct agent pause or ping command was discovered." : undefined,
-      }),
-    ],
-  };
+  const cliVersion = cliVersionResult.ok ? cliVersionResult.output : null;
 
   return {
-    data,
+    data: {
+      cliVersion,
+      discoveredAt,
+      items: [
+        makeDiscoveryItem({
+          id: "gateway_status",
+          label: "Gateway runtime status",
+          category: "gateway",
+          command: `${OPENCLAW_BIN} gateway status --json`,
+          controlMode: "native",
+          result: gatewayStatus,
+          sourcePath: gatewayStatus.ok
+            ? String((gatewayStatus.data.service as { command?: { sourcePath?: string } } | undefined)?.command?.sourcePath ?? `${OPENCLAW_BIN} gateway status --json`)
+            : `${OPENCLAW_BIN} gateway status --json`,
+          note: gatewayStatus.ok
+            ? `rpc:${String((gatewayStatus.data.rpc as { ok?: boolean } | undefined)?.ok ?? false)} service:${String((gatewayStatus.data.service as { runtime?: { state?: string } } | undefined)?.runtime?.state ?? "unknown")}`
+            : undefined,
+          details: gatewayStatus.ok
+            ? {
+                rpcOk: Boolean((gatewayStatus.data.rpc as { ok?: boolean } | undefined)?.ok ?? false),
+                serviceLoaded: Boolean((gatewayStatus.data.service as { loaded?: boolean } | undefined)?.loaded ?? false),
+                serviceState: String((gatewayStatus.data.service as { runtime?: { state?: string } } | undefined)?.runtime?.state ?? "unknown"),
+                pid: Number((gatewayStatus.data.service as { runtime?: { pid?: number } } | undefined)?.runtime?.pid ?? 0) || null,
+                port: Number((gatewayStatus.data.gateway as { port?: number } | undefined)?.port ?? 0) || null,
+                portStatus: String((gatewayStatus.data.port as { status?: string } | undefined)?.status ?? "unknown"),
+              }
+            : undefined,
+        }),
+        makeDiscoveryItem({
+          id: "gateway_health",
+          label: "Gateway health",
+          category: "gateway",
+          command: `${OPENCLAW_BIN} gateway health --json`,
+          controlMode: "native",
+          result: gatewayHealth,
+          note: gatewayHealth.ok ? `health ok:${String((gatewayHealth.data as { ok?: boolean } | undefined)?.ok ?? false)}` : undefined,
+          details: gatewayHealth.ok ? { ok: Boolean((gatewayHealth.data as { ok?: boolean } | undefined)?.ok ?? false) } : undefined,
+        }),
+        makeDiscoveryItem({
+          id: "gateway_probe",
+          label: "Gateway probe summary",
+          category: "gateway",
+          command: `${OPENCLAW_BIN} gateway probe --json`,
+          controlMode: "native",
+          result: gatewayProbe,
+          note: gatewayProbe.ok
+            ? `targets:${Array.isArray((gatewayProbe.data as { targets?: unknown[] } | undefined)?.targets) ? (gatewayProbe.data as { targets?: unknown[] }).targets?.length ?? 0 : 0} primary:${String((gatewayProbe.data as { primaryTargetId?: string } | undefined)?.primaryTargetId ?? "unknown")}`
+            : undefined,
+          details: gatewayProbe.ok
+            ? {
+                primaryTarget: String((gatewayProbe.data as { primaryTargetId?: string } | undefined)?.primaryTargetId ?? "unknown"),
+                targets: Array.isArray((gatewayProbe.data as { targets?: unknown[] } | undefined)?.targets) ? (gatewayProbe.data as { targets?: unknown[] }).targets?.length ?? 0 : 0,
+                warnings: Array.isArray((gatewayProbe.data as { warnings?: unknown[] } | undefined)?.warnings) ? (gatewayProbe.data as { warnings?: unknown[] }).warnings?.length ?? 0 : 0,
+                presenceEntries: Array.isArray((gatewayProbe.data as { targets?: Array<{ presence?: unknown[] }> } | undefined)?.targets?.[0]?.presence)
+                  ? ((gatewayProbe.data as { targets?: Array<{ presence?: unknown[] }> }).targets?.[0]?.presence?.length ?? 0)
+                  : 0,
+                defaultAgentId: String(
+                  (gatewayProbe.data as { targets?: Array<{ health?: { defaultAgentId?: string } }> } | undefined)?.targets?.[0]?.health?.defaultAgentId ?? "unknown",
+                ),
+              }
+            : undefined,
+        }),
+        makeDiscoveryItem({
+          id: "system_presence",
+          label: "System presence",
+          category: "system",
+          command: `${OPENCLAW_BIN} system presence --json`,
+          controlMode: "semi-native",
+          result: presence,
+          note: presence.ok ? `${presence.data.length} presence entries` : undefined,
+          details: presence.ok ? { entries: presence.data.length } : undefined,
+        }),
+        makeDiscoveryItem({
+          id: "heartbeat_last",
+          label: "Last heartbeat event",
+          category: "system",
+          command: `${OPENCLAW_BIN} system heartbeat last --json`,
+          controlMode: "semi-native",
+          result: heartbeatLast,
+          note: heartbeatLast.ok
+            ? `status:${String((heartbeatLast.data as { status?: string } | undefined)?.status ?? "unknown")} reason:${String((heartbeatLast.data as { reason?: string } | undefined)?.reason ?? "none")}`
+            : undefined,
+          details: heartbeatLast.ok
+            ? {
+                status: String((heartbeatLast.data as { status?: string } | undefined)?.status ?? "unknown"),
+                reason: String((heartbeatLast.data as { reason?: string } | undefined)?.reason ?? "none"),
+                durationMs: Number((heartbeatLast.data as { durationMs?: number } | undefined)?.durationMs ?? 0) || null,
+              }
+            : undefined,
+        }),
+        makeDiscoveryItem({
+          id: "cron_status",
+          label: "Cron runtime status",
+          category: "scheduler",
+          command: `${OPENCLAW_BIN} cron status --json`,
+          controlMode: "native",
+          result: cronStatus,
+          sourcePath: cronStatus.ok
+            ? String((cronStatus.data as { storePath?: string } | undefined)?.storePath ?? `${OPENCLAW_BIN} cron status --json`)
+            : `${OPENCLAW_BIN} cron status --json`,
+          note: cronStatus.ok
+            ? `enabled:${String((cronStatus.data as { enabled?: boolean } | undefined)?.enabled ?? false)} jobs:${String((cronStatus.data as { jobs?: number } | undefined)?.jobs ?? 0)}`
+            : undefined,
+          details: cronStatus.ok
+            ? {
+                enabled: Boolean((cronStatus.data as { enabled?: boolean } | undefined)?.enabled ?? false),
+                jobs: Number((cronStatus.data as { jobs?: number } | undefined)?.jobs ?? 0),
+                nextWakeAtMs: Number((cronStatus.data as { nextWakeAtMs?: number | null } | undefined)?.nextWakeAtMs ?? 0) || null,
+              }
+            : undefined,
+        }),
+        makeDiscoveryItem({
+          id: "cron_list",
+          label: "Cron job list",
+          category: "scheduler",
+          command: `${OPENCLAW_BIN} cron list --json --all`,
+          controlMode: "native",
+          result: cronList,
+          note: cronList.ok ? `${cronList.data.jobs?.length ?? 0} jobs returned by runtime list` : undefined,
+          details: cronList.ok ? { jobs: cronList.data.jobs?.length ?? 0 } : undefined,
+        }),
+      ],
+    },
+    meta: makeTruthMeta({
+      label: "Native discovery runtime",
+      sourceType: "composite",
+      path: `${OPENCLAW_BIN} gateway/system/cron runtime probes`,
+      authoritative: false,
+      fallback: !cliVersion,
+      updateCadence: "On request",
+      updatedAt: discoveredAt,
+      confidence: cliVersion ? "high" : "derived",
+      status: cliVersion ? "integrated" : "fallback",
+      note: "Runtime native discovery stays on the shorter cache window so gateway, scheduler, and presence state keep freshness semantics.",
+    }),
+  };
+}
+
+function mergeNativeDiscoverySnapshots(
+  runtimeSnapshot: ModuleSnapshot<NativeControlDiscovery>,
+  staticSnapshot: ModuleSnapshot<NativeControlDiscovery>,
+): ModuleSnapshot<NativeControlDiscovery> {
+  const discoveredAt = latestTimestamp([runtimeSnapshot.meta.updatedAt, staticSnapshot.meta.updatedAt]) ?? timestamp();
+  const cliVersion = runtimeSnapshot.data.cliVersion ?? staticSnapshot.data.cliVersion;
+  return {
+    data: {
+      cliVersion,
+      discoveredAt,
+      items: [...runtimeSnapshot.data.items, ...staticSnapshot.data.items],
+    },
     meta: makeTruthMeta({
       label: "Native discovery",
       sourceType: "composite",
       path: `${OPENCLAW_BIN} --version + gateway/system/cron/approvals/agents`,
       authoritative: false,
-      fallback: !data.cliVersion,
-      updateCadence: "On request",
+      fallback: !cliVersion,
+      updateCadence: "On request with split static/runtime caches",
       updatedAt: discoveredAt,
-      confidence: data.cliVersion ? "high" : "derived",
-      status: data.cliVersion ? "integrated" : "fallback",
-      note: "Native discovery is probed directly from the local OpenClaw CLI and only reports surfaces that were actually verified.",
+      confidence: cliVersion ? "high" : "derived",
+      status: cliVersion ? "integrated" : "fallback",
+      note: "Native discovery now reuses separate static and runtime snapshots so cold heavy views avoid repeating unchanged CLI help and registry probes.",
     }),
   };
+}
+
+function computeNativeControlDiscoverySnapshot(): ModuleSnapshot<NativeControlDiscovery> {
+  const staticSnapshot = getCachedValueSyncWithDiagnostics(
+    CACHE_PREFIX.nativeDiscoveryStatic,
+    CACHE_WINDOWS.nativeDiscoveryStatic,
+    computeNativeStaticDiscoverySnapshot,
+  ).value;
+  const runtimeSnapshot = getCachedValueSyncWithDiagnostics(
+    CACHE_PREFIX.nativeDiscoveryRuntime,
+    CACHE_WINDOWS.nativeDiscoveryRuntime,
+    computeNativeRuntimeDiscoverySnapshot,
+  ).value;
+  return mergeNativeDiscoverySnapshots(runtimeSnapshot, staticSnapshot);
 }
 
 function getNativeControlDiscoverySync() {
@@ -2003,6 +2392,15 @@ export async function getNativeControlDiscovery(): Promise<NativeControlDiscover
   return (await getNativeControlDiscoverySnapshot()).data;
 }
 
+export async function refreshNativeDiscovery() {
+  invalidateCachedKeys([
+    CACHE_PREFIX.nativeDiscovery,
+    CACHE_PREFIX.nativeDiscoveryStatic,
+    CACHE_PREFIX.nativeDiscoveryRuntime,
+  ]);
+  return getNativeControlDiscoverySnapshot();
+}
+
 function getControlCapabilityMap() {
   const discovery = getNativeControlDiscoverySync();
   const discoveryById = new Map(discovery.items.map((item) => [item.id, item]));
@@ -2012,6 +2410,7 @@ function getControlCapabilityMap() {
   const hasCronRuntime = discoveryById.get("cron_status")?.available ?? false;
   const heartbeatConfigured = Boolean(readOpenClawConfig().agents?.defaults?.heartbeat?.every);
   const hasApprovals = discoveryById.get("approvals_snapshot")?.available ?? exists(OPENCLAW_APPROVALS_PATH);
+  const hasAgentTurn = Boolean(discoveryById.get("agent_turn")?.available);
   const verifiedAt = discovery.discoveredAt;
   const evidence = (...ids: string[]) =>
     ids
@@ -2021,7 +2420,7 @@ function getControlCapabilityMap() {
       })
       .filter((item): item is string => Boolean(item));
 
-  return {
+  const map: Record<string, ControlCapability> = {
     ping_main_agent: {
       id: "ping_main_agent",
       label: "Ping Main Agent",
@@ -2034,25 +2433,31 @@ function getControlCapabilityMap() {
       available: hasCli,
       sourcePath: hasCli ? (discoveryById.get("system_event")?.sourcePath ?? `${OPENCLAW_BIN} system event --mode now --json`) : null,
       blockingReason: hasCli ? null : discoveryById.get("system_event")?.note ?? "OpenClaw CLI is unavailable.",
+      limitation: "This wakes the main system event/heartbeat path, not a direct per-agent RPC.",
       risk: "low",
       evidence: evidence("system_event", "system_heartbeat"),
       verifiedAt,
+      safeToExposeInDashboard: true,
     } satisfies ControlCapability,
     ping_agent: {
       id: "ping_agent",
-      label: "Ping Agent",
-      description: "Agent-targeted ping is not exposed by the local CLI, so the dashboard can only record operator intent.",
+      label: "Ping Configured Agent",
+      description: "Use the direct agent-turn gateway surface for a configured non-main agent.",
       explanation:
-        "This is overlay-only because discovery found a main-system wake path and agent management helpers, but no agent-specific ping command for non-main agents.",
-      controlMode: "overlay",
+        "This is semi-native because the CLI can send a real agent turn to a configured agent, but it is heavier than a lightweight heartbeat or ping primitive.",
+      controlMode: hasAgentTurn ? "semi-native" : "overlay",
       targetType: "agent",
       action: "ping_agent",
       available: true,
-      sourcePath: `${DB_PATH}::agent`,
-      blockingReason: "No agent-targeted native ping command was found in the local OpenClaw CLI.",
+      sourcePath: hasAgentTurn ? (discoveryById.get("agent_turn")?.sourcePath ?? `${OPENCLAW_BIN} agent --agent <id> --message <text> --json`) : `${DB_PATH}::agent`,
+      blockingReason: hasAgentTurn ? null : "No agent-targeted native ping command was found in the local OpenClaw CLI.",
+      limitation: hasAgentTurn
+        ? "This uses a real direct-turn invocation and may be slower or more expensive than a lightweight ping."
+        : "The dashboard can only record operator intent because no non-main ping primitive was verified.",
       risk: "low",
       evidence: evidence("system_event", "agents_manage", "agent_turn"),
       verifiedAt,
+      safeToExposeInDashboard: true,
     } satisfies ControlCapability,
     pause_agent: {
       id: "pause_agent",
@@ -2065,9 +2470,11 @@ function getControlCapabilityMap() {
       available: true,
       sourcePath: `${DB_PATH}::agent`,
       blockingReason: "No native pause control exists for an isolated agent in the local CLI.",
+      limitation: "Only agent inventory, bindings, and direct turns were verified; isolated pause/resume remains unavailable.",
       risk: "medium",
       evidence: evidence("agents_manage", "agents_list"),
       verifiedAt,
+      safeToExposeInDashboard: false,
     } satisfies ControlCapability,
     run_doctor: {
       id: "run_doctor",
@@ -2080,9 +2487,11 @@ function getControlCapabilityMap() {
       available: hasCli,
       sourcePath: hasCli ? `${OPENCLAW_BIN} doctor --non-interactive` : null,
       blockingReason: hasCli ? null : "OpenClaw CLI is unavailable.",
+      limitation: null,
       risk: "medium",
       evidence: hasCli ? [`${OPENCLAW_BIN} doctor --non-interactive`] : [],
       verifiedAt,
+      safeToExposeInDashboard: true,
     } satisfies ControlCapability,
     restart_gateway: {
       id: "restart_gateway",
@@ -2095,9 +2504,11 @@ function getControlCapabilityMap() {
       available: hasGateway,
       sourcePath: hasGateway ? `${OPENCLAW_BIN} gateway restart` : null,
       blockingReason: hasGateway ? null : discoveryById.get("gateway_status")?.note ?? "Gateway service controls are unavailable because the CLI is missing.",
+      limitation: null,
       risk: "critical",
       evidence: evidence("gateway_status", "gateway_health", "gateway_probe"),
       verifiedAt,
+      safeToExposeInDashboard: true,
     } satisfies ControlCapability,
     rerun_task: {
       id: "rerun_task",
@@ -2111,9 +2522,11 @@ function getControlCapabilityMap() {
       available: true,
       sourcePath: `${DB_PATH}::task`,
       blockingReason: "No local OpenClaw command exposes rerun for reconstructed dashboard tasks.",
+      limitation: discoveryById.get("task_lifecycle")?.note ?? "The local CLI exposes no task lifecycle surface for these derived dashboard task ids.",
       risk: "medium",
-      evidence: evidence("agent_turn", "agents_manage"),
+      evidence: evidence("task_lifecycle", "agent_turn", "agents_manage"),
       verifiedAt,
+      safeToExposeInDashboard: false,
     } satisfies ControlCapability,
     kill_task: {
       id: "kill_task",
@@ -2126,9 +2539,11 @@ function getControlCapabilityMap() {
       available: true,
       sourcePath: `${DB_PATH}::task`,
       blockingReason: "No local OpenClaw command exposes kill for reconstructed dashboard tasks.",
+      limitation: discoveryById.get("task_lifecycle")?.note ?? "The local CLI exposes no task lifecycle surface for these derived dashboard task ids.",
       risk: "high",
-      evidence: evidence("agent_turn", "agents_manage"),
+      evidence: evidence("task_lifecycle", "agent_turn", "agents_manage"),
       verifiedAt,
+      safeToExposeInDashboard: false,
     } satisfies ControlCapability,
     schedule_run_now: {
       id: "schedule_run_now",
@@ -2141,9 +2556,11 @@ function getControlCapabilityMap() {
       available: hasCli && (hasCronConfig || hasCronRuntime),
       sourcePath: hasCli && (hasCronConfig || hasCronRuntime) ? `${OPENCLAW_BIN} cron run <jobId>` : null,
       blockingReason: hasCli && (hasCronConfig || hasCronRuntime) ? null : discoveryById.get("cron_status")?.note ?? "No native cron store was detected.",
+      limitation: null,
       risk: "medium",
       evidence: evidence("cron_status", "cron_list", "cron_runs", "cron_edit"),
       verifiedAt,
+      safeToExposeInDashboard: true,
     } satisfies ControlCapability,
     schedule_toggle: {
       id: "schedule_toggle",
@@ -2156,9 +2573,11 @@ function getControlCapabilityMap() {
       available: hasCli && (hasCronConfig || hasCronRuntime),
       sourcePath: hasCli && (hasCronConfig || hasCronRuntime) ? `${OPENCLAW_BIN} cron enable|disable <jobId>` : null,
       blockingReason: hasCli && (hasCronConfig || hasCronRuntime) ? null : discoveryById.get("cron_status")?.note ?? "No native cron store was detected.",
+      limitation: null,
       risk: "low",
       evidence: evidence("cron_status", "cron_list", "cron_edit"),
       verifiedAt,
+      safeToExposeInDashboard: true,
     } satisfies ControlCapability,
     heartbeat_run: {
       id: "heartbeat_run",
@@ -2171,9 +2590,11 @@ function getControlCapabilityMap() {
       available: hasCli,
       sourcePath: hasCli ? (discoveryById.get("system_event")?.sourcePath ?? `${OPENCLAW_BIN} system event --mode now --json`) : null,
       blockingReason: hasCli ? null : discoveryById.get("system_event")?.note ?? "OpenClaw CLI is unavailable.",
+      limitation: "This uses the shared system event bus rather than a dedicated scheduler job RPC.",
       risk: "low",
       evidence: evidence("system_event", "system_heartbeat"),
       verifiedAt,
+      safeToExposeInDashboard: true,
     } satisfies ControlCapability,
     heartbeat_toggle: {
       id: "heartbeat_toggle",
@@ -2186,9 +2607,11 @@ function getControlCapabilityMap() {
       available: hasCli && heartbeatConfigured,
       sourcePath: hasCli && heartbeatConfigured ? (discoveryById.get("system_heartbeat")?.sourcePath ?? `${OPENCLAW_BIN} system heartbeat enable|disable`) : null,
       blockingReason: hasCli && heartbeatConfigured ? null : discoveryById.get("system_heartbeat")?.note ?? "Heartbeat is not configured for native control.",
+      limitation: "Only the shared default heartbeat loop is exposed; CLI help exposes no per-agent selector, so non-main heartbeat toggles still fall back to overlay semantics.",
       risk: "low",
       evidence: evidence("system_heartbeat", "heartbeat_last"),
       verifiedAt,
+      safeToExposeInDashboard: true,
     } satisfies ControlCapability,
     approval_snapshot: {
       id: "approval_snapshot",
@@ -2201,9 +2624,11 @@ function getControlCapabilityMap() {
       available: hasApprovals,
       sourcePath: hasApprovals ? (discoveryById.get("approvals_snapshot")?.sourcePath ?? `${OPENCLAW_BIN} approvals get --json`) : OPENCLAW_APPROVALS_PATH,
       blockingReason: hasApprovals ? null : discoveryById.get("approvals_snapshot")?.note ?? "Native approval config is unavailable.",
+      limitation: "This is a policy/config snapshot, not a live per-request approval queue.",
       risk: "low",
       evidence: evidence("approvals_snapshot"),
       verifiedAt,
+      safeToExposeInDashboard: true,
     } satisfies ControlCapability,
     approval_allowlist: {
       id: "approval_allowlist",
@@ -2219,9 +2644,28 @@ function getControlCapabilityMap() {
       blockingReason: discoveryById.get("approvals_allowlist")?.available
         ? "Policy editing is available, but dashboard approval decisions remain overlay-managed."
         : discoveryById.get("approvals_allowlist")?.note ?? "Approval allowlist hooks were not discovered.",
+      limitation: "This mutates the approval policy layer only; it does not approve or reject a queued request.",
       risk: "medium",
       evidence: evidence("approvals_allowlist", "approvals_snapshot", "approvals_set"),
       verifiedAt,
+      safeToExposeInDashboard: false,
+    } satisfies ControlCapability,
+    approval_policy_replace: {
+      id: "approval_policy_replace",
+      label: "Approval Policy Replace",
+      description: "Replace the native exec approvals policy JSON through the CLI.",
+      explanation: "This is native because the CLI can upload a replacement approval policy file to the real OpenClaw runtime.",
+      controlMode: discoveryById.get("approvals_set")?.available ? "native" : "overlay",
+      targetType: "approval",
+      action: "approval_policy_replace",
+      available: Boolean(discoveryById.get("approvals_set")?.available),
+      sourcePath: discoveryById.get("approvals_set")?.sourcePath ?? `${OPENCLAW_BIN} approvals set --file <path>`,
+      blockingReason: discoveryById.get("approvals_set")?.available ? null : discoveryById.get("approvals_set")?.note ?? "Approval policy replace hook was not discovered.",
+      limitation: "This replaces the policy file; it does not act on an individual approval request already shown in the dashboard queue.",
+      risk: "medium",
+      evidence: evidence("approvals_set", "approvals_snapshot"),
+      verifiedAt,
+      safeToExposeInDashboard: false,
     } satisfies ControlCapability,
     approval_decision: {
       id: "approval_decision",
@@ -2235,9 +2679,11 @@ function getControlCapabilityMap() {
       available: true,
       sourcePath: `${DB_PATH}::approval`,
       blockingReason: "No native per-request approval decision command was found in the local OpenClaw CLI.",
+      limitation: discoveryById.get("approval_queue_decision")?.note ?? "The CLI exposes approval policy hooks but not per-request queue decisions.",
       risk: "medium",
-      evidence: evidence("approvals_snapshot", "approvals_set", "approvals_allowlist"),
+      evidence: evidence("approval_queue_decision", "approvals_snapshot", "approvals_set", "approvals_allowlist"),
       verifiedAt,
+      safeToExposeInDashboard: false,
     } satisfies ControlCapability,
     main_agent_turn: {
       id: "main_agent_turn",
@@ -2253,9 +2699,62 @@ function getControlCapabilityMap() {
       blockingReason: discoveryById.get("agent_turn")?.available
         ? "Available as a verified gateway-mediated CLI path, but not wired into the lightweight dashboard controls."
         : discoveryById.get("agent_turn")?.note ?? "Direct agent-turn CLI surface was not discovered.",
+      limitation: "This is a heavier operational tool than the main heartbeat wake path and may create a real agent turn.",
       risk: "medium",
       evidence: evidence("agent_turn", "agents_list"),
       verifiedAt,
+      safeToExposeInDashboard: false,
+    } satisfies ControlCapability,
+    agent_status_registry: {
+      id: "agent_status_registry",
+      label: "Agent Status Registry",
+      description: "Read configured agent inventory and corroborate runtime presence through native discovery.",
+      explanation: "This is semi-native because agent identity is reported directly by the CLI, while runtime freshness is corroborated from presence and gateway probe outputs.",
+      controlMode: discoveryById.get("agents_list")?.available ? "semi-native" : "overlay",
+      targetType: "agent",
+      action: "agent_status_registry",
+      available: Boolean(discoveryById.get("agents_list")?.available),
+      sourcePath: discoveryById.get("agents_list")?.sourcePath ?? `${OPENCLAW_BIN} agents list --json`,
+      blockingReason: discoveryById.get("agents_list")?.available ? null : discoveryById.get("agents_list")?.note ?? "Native agent registry surface was not discovered.",
+      limitation: "Live agent status still remains a composite over session ledgers, presence entries, and logs rather than a dedicated per-agent status RPC.",
+      risk: "low",
+      evidence: evidence("agents_list", "system_presence", "gateway_probe"),
+      verifiedAt,
+      safeToExposeInDashboard: true,
+    } satisfies ControlCapability,
+    scheduler_create: {
+      id: "scheduler_create",
+      label: "Create Scheduler Job",
+      description: "Create a native cron job through the Gateway scheduler.",
+      explanation: "This is native because the CLI exposes real scheduler job creation rather than a dashboard-only overlay record.",
+      controlMode: discoveryById.get("cron_add")?.available ? "native" : "overlay",
+      targetType: "schedule",
+      action: "scheduler_create",
+      available: Boolean(discoveryById.get("cron_add")?.available),
+      sourcePath: discoveryById.get("cron_add")?.sourcePath ?? `${OPENCLAW_BIN} cron add --json`,
+      blockingReason: discoveryById.get("cron_add")?.available ? null : discoveryById.get("cron_add")?.note ?? "Cron create surface was not discovered.",
+      limitation: "Phase 9 safely exposes native create through a constrained dashboard form for cron/interval system-event or agent-message jobs; advanced job flags remain CLI-only.",
+      risk: "medium",
+      evidence: evidence("cron_add", "cron_status"),
+      verifiedAt,
+      safeToExposeInDashboard: true,
+    } satisfies ControlCapability,
+    scheduler_remove: {
+      id: "scheduler_remove",
+      label: "Remove Scheduler Job",
+      description: "Remove a native cron job through the Gateway scheduler.",
+      explanation: "This is native because the CLI exposes real scheduler job deletion for runtime-managed jobs.",
+      controlMode: discoveryById.get("cron_remove")?.available ? "native" : "overlay",
+      targetType: "schedule",
+      action: "scheduler_remove",
+      available: Boolean(discoveryById.get("cron_remove")?.available),
+      sourcePath: discoveryById.get("cron_remove")?.sourcePath ?? `${OPENCLAW_BIN} cron rm <jobId> --json`,
+      blockingReason: discoveryById.get("cron_remove")?.available ? null : discoveryById.get("cron_remove")?.note ?? "Cron remove surface was not discovered.",
+      limitation: "Removal is safe to expose only for real native cron jobs after explicit confirmation; synthetic heartbeat and runtime-monitor rows remain protected.",
+      risk: "high",
+      evidence: evidence("cron_remove", "cron_status"),
+      verifiedAt,
+      safeToExposeInDashboard: true,
     } satisfies ControlCapability,
     cron_run_history: {
       id: "cron_run_history",
@@ -2268,11 +2767,113 @@ function getControlCapabilityMap() {
       available: Boolean(discoveryById.get("cron_runs")?.available),
       sourcePath: discoveryById.get("cron_runs")?.sourcePath ?? `${OPENCLAW_BIN} cron runs --id <jobId> --limit 50`,
       blockingReason: discoveryById.get("cron_runs")?.available ? null : discoveryById.get("cron_runs")?.note ?? "Cron run history surface was not discovered.",
+      limitation: "History lookup requires an explicit real job id; synthetic heartbeat or runtime-monitor rows do not map to native cron-run history.",
       risk: "low",
       evidence: evidence("cron_runs", "cron_status"),
       verifiedAt,
+      safeToExposeInDashboard: true,
     } satisfies ControlCapability,
+  };
+
+  // Phase 2 Feature 3: Consolidate risk and safeToExposeInDashboard from ActionMeta
+  // where an ActionMeta entry exists for the capability's action key.
+  for (const cap of Object.values(map)) {
+    const derived = deriveCapabilityFields(cap.action);
+    if (derived) {
+      cap.risk = derived.risk;
+      cap.safeToExposeInDashboard = derived.safeToExposeInDashboard;
+    }
+  }
+
+  return map;
+}
+
+function sortCapabilities(capabilities: ControlCapability[]) {
+  const modeRank: Record<ControlMode, number> = { native: 0, "semi-native": 1, overlay: 2 };
+  return [...capabilities].sort((a, b) => {
+    if (modeRank[a.controlMode] !== modeRank[b.controlMode]) {
+      return modeRank[a.controlMode] - modeRank[b.controlMode];
+    }
+    if (a.safeToExposeInDashboard !== b.safeToExposeInDashboard) {
+      return a.safeToExposeInDashboard ? -1 : 1;
+    }
+    return a.label.localeCompare(b.label);
+  });
+}
+
+function summarizeCapabilityReason(capability: ControlCapability) {
+  return capability.blockingReason ?? capability.limitation ?? capability.explanation;
+}
+
+function buildCompactCapabilityGroups(capabilities: ControlCapability[]): ControlCapabilityCompactGroup[] {
+  const items: ControlCapabilityCompactItem[] = capabilities.map((capability) => ({
+    id: capability.id,
+    label: capability.label,
+    controlMode: capability.controlMode,
+    targetType: capability.targetType,
+    action: capability.action,
+    available: capability.available,
+    safeToExposeInDashboard: capability.safeToExposeInDashboard,
+    reason: summarizeCapabilityReason(capability),
+    limitation: capability.limitation,
+    verifiedAt: capability.verifiedAt,
+  }));
+  const byMode = {
+    native: items.filter((item) => item.controlMode === "native" && item.available),
+    "semi-native": items.filter((item) => item.controlMode === "semi-native" && item.available),
+    overlay: items.filter((item) => item.controlMode === "overlay"),
+    blocked: items.filter((item) => !item.available || !item.safeToExposeInDashboard),
   } as const;
+
+  return [
+    { mode: "native", label: "Native", count: byMode.native.length, items: byMode.native },
+    { mode: "semi-native", label: "Semi-native", count: byMode["semi-native"].length, items: byMode["semi-native"] },
+    { mode: "overlay", label: "Overlay", count: byMode.overlay.length, items: byMode.overlay },
+    { mode: "blocked", label: "Blocked", count: byMode.blocked.length, items: byMode.blocked },
+  ];
+}
+
+function computeControlCapabilityBundleSnapshot(): ModuleSnapshot<ControlCapabilityBundle> {
+  const capabilities = sortCapabilities(Object.values(getControlCapabilityMap()));
+  /* dev-time: verify ActionMeta ↔ ControlCapability field alignment */
+  checkCapabilityAlignment(capabilities);
+  const compactGroups = buildCompactCapabilityGroups(capabilities);
+  const updatedAt = latestTimestamp(capabilities.map((capability) => capability.verifiedAt)) ?? timestamp();
+  return {
+    data: {
+      generatedAt: timestamp(),
+      capabilities,
+      compactGroups,
+      total: capabilities.length,
+      safeToExpose: capabilities.filter((capability) => capability.safeToExposeInDashboard && capability.available).length,
+      blockedOrUnsupported: capabilities.filter((capability) => !capability.available || !capability.safeToExposeInDashboard).length,
+    },
+    meta: makeTruthMeta({
+      label: "Control capability bundle",
+      sourceType: "composite",
+      path: `${OPENCLAW_BIN} gateway/system/cron/approvals/agents + ${DB_PATH}`,
+      authoritative: false,
+      fallback: capabilities.length === 0,
+      updateCadence: "On request with capability bundle cache reuse",
+      updatedAt,
+      confidence: "derived",
+      status: capabilities.length > 0 ? "integrated" : "fallback",
+      note: "Capability bundle reuses verified native discovery plus connector policy rules so source-truth and exports do not rebuild control classification separately.",
+    }),
+  };
+}
+
+export async function getControlCapabilityBundleSnapshot(): Promise<ModuleSnapshot<ControlCapabilityBundle>> {
+  const { value, diagnostics } = await getCachedValueWithDiagnostics(
+    CACHE_PREFIX.capabilityBundle,
+    CACHE_WINDOWS.capabilityBundle,
+    async () => computeControlCapabilityBundleSnapshot(),
+  );
+  return withSnapshotDiagnostics(value, diagnostics, STALE_THRESHOLDS.capabilityBundle);
+}
+
+export async function getControlCapabilitiesCompact(): Promise<ControlCapabilityCompactGroup[]> {
+  return (await getControlCapabilityBundleSnapshot()).data.compactGroups;
 }
 
 export function getActionCapability(action: string, context?: { targetId?: string }) {
@@ -2289,6 +2890,8 @@ export function getActionCapability(action: string, context?: { targetId?: strin
       available: false,
       controlMode: "overlay" as const,
       blockingReason: "Only the default main heartbeat can be toggled through the native CLI.",
+      limitation: "Non-main heartbeats are visible through runtime discovery, but only the default main heartbeat exposes native enable/disable controls.",
+      safeToExposeInDashboard: false,
     };
   }
   if (action === "run_job_now" && context?.targetId === "runtime-health-monitor") {
@@ -2298,6 +2901,7 @@ export function getActionCapability(action: string, context?: { targetId?: strin
       label: "Run Health Monitor Check",
       description: "Perform a native health probe now.",
       sourcePath: `${OPENCLAW_BIN} health --json`,
+      safeToExposeInDashboard: true,
     };
   }
   if (action === "toggle_job" && context?.targetId === "runtime-health-monitor") {
@@ -2307,6 +2911,8 @@ export function getActionCapability(action: string, context?: { targetId?: strin
       available: false,
       sourcePath: `${DB_PATH}::schedule`,
       blockingReason: "Gateway health monitor enable/disable is not exposed as a native toggle.",
+      limitation: "The runtime health check can be executed natively, but its enable/disable state is still represented through the dashboard schedule overlay.",
+      safeToExposeInDashboard: false,
     };
   }
   if (action === "ping_agent" && context?.targetId === "main") {
@@ -2339,11 +2945,141 @@ export function getActionCapability(action: string, context?: { targetId?: strin
   if (action === "approve_request" || action === "reject_request") {
     return capabilities.approval_decision;
   }
+  if (action === "scheduler_create") {
+    return capabilities.scheduler_create;
+  }
+  if (action === "scheduler_remove") {
+    return capabilities.scheduler_remove;
+  }
+  if (action === "cron_run_history") {
+    return capabilities.cron_run_history;
+  }
+  if (action === "send_agent_message") {
+    return capabilities.main_agent_turn;
+  }
+  if (action === "dispatch_task") {
+    return capabilities.main_agent_turn;
+  }
   return null;
 }
 
 export async function getControlCapabilities(): Promise<ControlCapability[]> {
-  return Object.values(getControlCapabilityMap());
+  return (await getControlCapabilityBundleSnapshot()).data.capabilities;
+}
+
+export async function getControlCapabilitiesDetailed(): Promise<ControlCapability[]> {
+  return getControlCapabilities();
+}
+
+export async function exportControlCapabilities(
+  format: "json" | "md" = "md",
+  localeInput?: string | Locale,
+) {
+  const { locale, t, timestamp: ts } = buildReportHelpers(localeInput);
+  const bundle = await getControlCapabilityBundleSnapshot();
+  const report = {
+    generatedAt: timestamp(),
+    locale,
+    summary: {
+      total: bundle.data.total,
+      safeToExpose: bundle.data.safeToExpose,
+      blockedOrUnsupported: bundle.data.blockedOrUnsupported,
+    },
+    groups: bundle.data.compactGroups,
+    capabilities: bundle.data.capabilities,
+  };
+
+  if (format === "json") {
+    return JSON.stringify(report, null, 2);
+  }
+
+  const lines = [
+    `# ${t("label.capabilityExport")}`,
+    "",
+    `${t("label.created")}: ${ts(report.generatedAt)}`,
+    `${t("label.summary")}: ${report.summary.total}`,
+    `${t("label.safeToExpose")}: ${report.summary.safeToExpose}`,
+    `${t("label.blocked")}: ${report.summary.blockedOrUnsupported}`,
+    "",
+  ];
+
+  report.groups.forEach((group) => {
+    lines.push(`## ${group.label}`);
+    lines.push("");
+    lines.push(
+      ...markdownList(
+        group.items.map(
+          (item) =>
+            `${item.label} | ${group.mode === "blocked" ? t("label.blocked") : t(`enum.controlMode.${item.controlMode}`)} | ${item.safeToExposeInDashboard ? t("enum.yes") : t("enum.no")} | ${item.reason}`,
+        ),
+      ),
+    );
+    lines.push("");
+  });
+
+  return lines.join("\n");
+}
+
+export async function getIncidentTriagePresets(localeInput?: string | Locale): Promise<TriagePreset[]> {
+  const locale = normalizeLocale(localeInput ?? "en");
+  const t = createTranslator(locale);
+  return [
+    {
+      id: "active-high-severity",
+      label: t("preset.activeHighSeverity"),
+      description: t("preset.activeHighSeverity.description"),
+      href: "/incidents?preset=active-high-severity",
+    },
+    {
+      id: "unacknowledged",
+      label: t("preset.unacknowledged"),
+      description: t("preset.unacknowledged.description"),
+      href: "/incidents?preset=unacknowledged",
+    },
+    {
+      id: "owned-by-operator",
+      label: t("preset.ownedByOperator"),
+      description: t("preset.ownedByOperator.description"),
+      href: "/incidents?preset=owned-by-operator",
+    },
+    {
+      id: "recently-failed",
+      label: t("preset.recentlyFailed"),
+      description: t("preset.recentlyFailed.description"),
+      href: "/incidents?preset=recently-failed",
+    },
+    {
+      id: "resolved-today",
+      label: t("preset.resolvedToday"),
+      description: t("preset.resolvedToday.description"),
+      href: "/incidents?preset=resolved-today",
+    },
+  ];
+}
+
+export async function getActionQuickViews(localeInput?: string | Locale): Promise<TriagePreset[]> {
+  const locale = normalizeLocale(localeInput ?? "en");
+  const t = createTranslator(locale);
+  return [
+    {
+      id: "recently-failed",
+      label: t("preset.recentlyFailed"),
+      description: t("preset.actionRecentlyFailed.description"),
+      href: "/actions?preset=recently-failed",
+    },
+    {
+      id: "blocked",
+      label: t("label.blocked"),
+      description: t("preset.blocked.description"),
+      href: "/actions?preset=blocked",
+    },
+    {
+      id: "native-only",
+      label: t("preset.nativeOnly"),
+      description: t("preset.nativeOnly.description"),
+      href: "/actions?preset=native-only",
+    },
+  ];
 }
 
 async function runAuditedAction<T>(
@@ -2352,7 +3088,31 @@ async function runAuditedAction<T>(
 ) {
   try {
     assertActionAllowed(options.risk);
+
+    /* ── server-side replay protection (Bundle I) ── */
+    if (options.idempotencyKey) {
+      const existing = database()
+        .prepare("SELECT * FROM action_dedup WHERE idempotency_key = ?")
+        .get(options.idempotencyKey) as ActionDedupRow | undefined;
+      if (existing) {
+        return buildActionResult({
+          action: options.action,
+          targetType: options.targetType,
+          targetId: options.targetId,
+          message: `Already applied: ${existing.result_message}`,
+          controlMode: options.controlMode,
+          sourcePath: options.sourcePath,
+          blockingReason: null,
+          status: "already_applied",
+          auditId: existing.audit_id,
+        });
+      }
+    }
+
     const result = await execute();
+    const baseDetails = result.details ?? null;
+    const uiTag = options.uiSource ? `Triggered from ${options.uiSource}` : null;
+    const details = baseDetails && uiTag ? `${baseDetails} · ${uiTag}` : uiTag ?? baseDetails;
     const auditId = writeAudit({
       actor: "operator",
       action: options.action,
@@ -2364,8 +3124,29 @@ async function runAuditedAction<T>(
       controlMode: options.controlMode,
       sourcePath: result.sourcePath ?? options.sourcePath,
       blockingReason: result.blockingReason ?? null,
-      details: result.details ?? null,
+      details,
     });
+
+    /* ── record dedup entry after successful execution ── */
+    if (options.idempotencyKey) {
+      database()
+        .prepare(
+          `INSERT OR IGNORE INTO action_dedup
+           (idempotency_key, action, target_type, target_id, audit_id, result_status, result_message, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          options.idempotencyKey,
+          options.action,
+          options.targetType,
+          options.targetId,
+          auditId,
+          result.status ?? "completed",
+          result.message,
+          timestamp(),
+        );
+    }
+
     return buildActionResult({
       action: options.action,
       targetType: options.targetType,
@@ -3331,7 +4112,7 @@ export async function getSystemSnapshot(): Promise<SystemSnapshot> {
 }
 
 async function computeSourceTruthRegistry(): Promise<SourceTruthModule[]> {
-  const [system, agents, tasks, approvals, schedules, logs, incidents, memory, docs, team, capabilities, runbooksSnapshot, actionHistorySnapshot, recoveryHistorySnapshot, discoverySnapshot] = await Promise.all([
+  const [system, agents, tasks, approvals, schedules, logs, incidents, memory, docs, team, capabilityBundleSnapshot, runbooksSnapshot, actionHistorySnapshot, recoveryHistorySnapshot, discoverySnapshot] = await Promise.all([
     getSystemSnapshot(),
     getAgentsSnapshot(),
     getTasksSnapshot(),
@@ -3342,13 +4123,14 @@ async function computeSourceTruthRegistry(): Promise<SourceTruthModule[]> {
     getMemorySnapshot(),
     getDocsSnapshot(),
     getTeamSnapshot(),
-    getControlCapabilities(),
+    getControlCapabilityBundleSnapshot(),
     getRunbooksSnapshot(),
     getActionHistorySnapshot(),
     getRecoveryHistorySnapshot(),
     getNativeControlDiscoverySnapshot(),
   ]);
   const discovery = discoverySnapshot.data;
+  const capabilities = capabilityBundleSnapshot.data.capabilities;
   const approvalsDiscovery = discovery.items.find((item) => item.id === "approvals_snapshot");
   const presenceDiscovery = discovery.items.find((item) => item.id === "system_presence");
   const cronStatusDiscovery = discovery.items.find((item) => item.id === "cron_status");
@@ -3735,40 +4517,102 @@ export async function getSourceTruthRegistry(): Promise<SourceTruthModule[]> {
   return (await getSourceTruthRegistrySnapshot()).data;
 }
 
-export async function getCacheDiagnostics() {
-  const [system, sourceTruth, runbooks, actions, recoveryHistory, logs, incidents, incidentWorkflow, schedules, probes, discovery] = await Promise.all([
-    getSystemSnapshot(),
+async function computeSourceTruthBundleSnapshot(): Promise<ModuleSnapshot<SourceTruthBundle>> {
+  const [registrySnapshot, probesSnapshot, discoverySnapshot, capabilityBundleSnapshot] = await Promise.all([
     getSourceTruthRegistrySnapshot(),
-    getRunbooksSnapshot(),
-    getActionHistorySnapshot(),
-    getRecoveryHistorySnapshot(),
-    getLogsSnapshot(),
-    getIncidentsSnapshot(),
-    getIncidentWorkflowSnapshot(),
-    getSchedulesSnapshot(),
     getEndpointProbesSnapshot(),
     getNativeControlDiscoverySnapshot(),
+    getControlCapabilityBundleSnapshot(),
   ]);
 
-  return [
-    { key: "system", label: "System", diagnostics: system.diagnostics ?? null, updatedAt: system.meta.updatedAt, sourcePath: system.meta.path },
-    { key: "source-truth", label: "Source Truth", diagnostics: sourceTruth.diagnostics ?? null, updatedAt: sourceTruth.meta.updatedAt, sourcePath: sourceTruth.meta.path },
-    { key: "recovery", label: "Recovery", diagnostics: runbooks.diagnostics ?? null, updatedAt: runbooks.meta.updatedAt, sourcePath: runbooks.meta.path },
-    { key: "actions", label: "Actions", diagnostics: actions.diagnostics ?? null, updatedAt: actions.meta.updatedAt, sourcePath: actions.meta.path },
-    { key: "recovery-history", label: "Recovery History", diagnostics: recoveryHistory.diagnostics ?? null, updatedAt: recoveryHistory.meta.updatedAt, sourcePath: recoveryHistory.meta.path },
-    { key: "logs", label: "Logs", diagnostics: logs.diagnostics ?? null, updatedAt: logs.meta.updatedAt, sourcePath: logs.meta.path },
-    { key: "incidents", label: "Incidents", diagnostics: incidents.diagnostics ?? null, updatedAt: incidents.meta.updatedAt, sourcePath: incidents.meta.path },
-    {
-      key: "incident-workflow",
-      label: "Incident workflow",
-      diagnostics: incidentWorkflow.diagnostics ?? null,
-      updatedAt: incidentWorkflow.meta.updatedAt,
-      sourcePath: incidentWorkflow.meta.path,
+  return {
+    data: {
+      registrySnapshot,
+      probesSnapshot,
+      discoverySnapshot,
+      capabilityBundle: capabilityBundleSnapshot.data,
     },
-    { key: "scheduler", label: "Scheduler", diagnostics: schedules.diagnostics ?? null, updatedAt: schedules.meta.updatedAt, sourcePath: schedules.meta.path },
-    { key: "endpoint-probes", label: "Endpoint probes", diagnostics: probes.diagnostics ?? null, updatedAt: probes.meta.updatedAt, sourcePath: probes.meta.path },
-    { key: "native-discovery", label: "Native discovery", diagnostics: discovery.diagnostics ?? null, updatedAt: discovery.meta.updatedAt, sourcePath: discovery.meta.path },
-  ];
+    meta: makeTruthMeta({
+      label: "Source Truth bundle",
+      sourceType: "composite",
+      path: "connector source-truth bundle",
+      authoritative: false,
+      fallback: false,
+      updateCadence: "On request with heavy-path bundle reuse",
+      updatedAt: latestTimestamp([
+        registrySnapshot.meta.updatedAt,
+        probesSnapshot.meta.updatedAt,
+        discoverySnapshot.meta.updatedAt,
+        capabilityBundleSnapshot.meta.updatedAt,
+      ]),
+      confidence: "derived",
+      status: "integrated",
+      note: "Source Truth bundle reuses cached registry, endpoint, discovery, and capability sections so the page avoids rebuilding the heaviest truth transforms twice.",
+    }),
+  };
+}
+
+export async function getSourceTruthBundleSnapshot(): Promise<ModuleSnapshot<SourceTruthBundle>> {
+  const { value, diagnostics } = await getCachedValueWithDiagnostics(
+    CACHE_PREFIX.sourceTruthBundle,
+    CACHE_WINDOWS.sourceTruthBundle,
+    computeSourceTruthBundleSnapshot,
+  );
+  return withSnapshotDiagnostics(value, diagnostics, STALE_THRESHOLDS.sourceTruthBundle);
+}
+
+export async function getSourceTruthBundle(): Promise<SourceTruthBundle> {
+  return (await getSourceTruthBundleSnapshot()).data;
+}
+
+export async function getCacheDiagnostics() {
+  const entries = [
+    { key: "system", cacheKey: CACHE_PREFIX.system, label: "System", sourcePath: "connector system snapshot", threshold: STALE_THRESHOLDS.system },
+    { key: "source-truth", cacheKey: CACHE_PREFIX.sourceTruth, label: "Source Truth", sourcePath: "connector truth registry", threshold: STALE_THRESHOLDS.sourceTruth },
+    { key: "source-truth-bundle", cacheKey: CACHE_PREFIX.sourceTruthBundle, label: "Source Truth bundle", sourcePath: "connector source-truth bundle", threshold: STALE_THRESHOLDS.sourceTruthBundle },
+    { key: "capability-bundle", cacheKey: CACHE_PREFIX.capabilityBundle, label: "Capability bundle", sourcePath: `${OPENCLAW_BIN} gateway/system/cron/approvals/agents + ${DB_PATH}`, threshold: STALE_THRESHOLDS.capabilityBundle },
+    { key: "recovery", cacheKey: CACHE_PREFIX.runbooks, label: "Recovery", sourcePath: `${DB_PATH}::recovery_history + connector runbook registry + ${OPENCLAW_LOGS_DIR}`, threshold: STALE_THRESHOLDS.recovery },
+    { key: "actions", cacheKey: CACHE_PREFIX.actionHistory, label: "Actions", sourcePath: `${DB_PATH}::audit_log + native control classification`, threshold: STALE_THRESHOLDS.actions },
+    { key: "recovery-history", cacheKey: CACHE_PREFIX.recoveryHistory, label: "Recovery History", sourcePath: `${DB_PATH}::recovery_history`, threshold: STALE_THRESHOLDS.recovery },
+    { key: "logs", cacheKey: CACHE_PREFIX.logs, label: "Logs", sourcePath: `${OPENCLAW_LOGS_DIR} + ${DB_PATH}::event_log`, threshold: STALE_THRESHOLDS.logs },
+    { key: "incidents", cacheKey: CACHE_PREFIX.incidents, label: "Incidents", sourcePath: `${OPENCLAW_LOGS_DIR} + ${DB_PATH}::incident`, threshold: STALE_THRESHOLDS.incidents },
+    { key: "incident-workflow", cacheKey: CACHE_PREFIX.incidentWorkflow, label: "Incident workflow", sourcePath: `${DB_PATH}::incident_workflow_event + ${DB_PATH}::audit_log + ${OPENCLAW_LOGS_DIR}`, threshold: STALE_THRESHOLDS.incidentWorkflow },
+    { key: "office", cacheKey: CACHE_PREFIX.office, label: "Office", sourcePath: `${OPENCLAW_CONFIG_PATH} + ${OPENCLAW_LOGS_DIR} + ${DB_PATH}::task + ${DB_PATH}::incident + ${DB_PATH}::audit_log`, threshold: STALE_THRESHOLDS.office },
+    { key: "scheduler", cacheKey: CACHE_PREFIX.schedules, label: "Scheduler", sourcePath: `${OPENCLAW_CRON_PATH} + ${DB_PATH}::schedule`, threshold: STALE_THRESHOLDS.scheduler },
+    { key: "endpoint-probes", cacheKey: CACHE_PREFIX.endpointProbes, label: "Endpoint probes", sourcePath: "http://127.0.0.1:18789/ + http://127.0.0.1:18792/ + http://127.0.0.1:18791/", threshold: STALE_THRESHOLDS.endpointProbes },
+    { key: "native-discovery", cacheKey: CACHE_PREFIX.nativeDiscovery, label: "Native discovery", sourcePath: `${OPENCLAW_BIN} --version + gateway/system/cron/approvals/agents`, threshold: STALE_THRESHOLDS.nativeDiscovery },
+    { key: "native-discovery-static", cacheKey: CACHE_PREFIX.nativeDiscoveryStatic, label: "Native discovery static", sourcePath: `${OPENCLAW_BIN} --version + help/registry/config probes`, threshold: STALE_THRESHOLDS.nativeDiscovery },
+    { key: "native-discovery-runtime", cacheKey: CACHE_PREFIX.nativeDiscoveryRuntime, label: "Native discovery runtime", sourcePath: `${OPENCLAW_BIN} gateway/system/cron runtime probes`, threshold: STALE_THRESHOLDS.nativeDiscovery },
+  ] as const;
+
+  return entries.map((entry) => {
+    const cache = peekCacheDiagnostics(entry.cacheKey);
+    const diagnostics = cache
+      ? buildSnapshotDiagnostics(
+          makeTruthMeta({
+            label: entry.label,
+            sourceType: "composite",
+            path: entry.sourcePath,
+            authoritative: false,
+            fallback: false,
+            updateCadence: "On request",
+            updatedAt: cache.lastSnapshotAt,
+            confidence: "derived",
+            status: "integrated",
+          }),
+          cache,
+          entry.threshold,
+        )
+      : null;
+
+    return {
+      key: entry.key,
+      label: entry.label,
+      diagnostics,
+      updatedAt: cache?.lastSnapshotAt ?? null,
+      sourcePath: entry.sourcePath,
+    };
+  });
 }
 
 export async function getPerformanceDiagnostics() {
@@ -3779,11 +4623,17 @@ export async function getPerformanceDiagnostics() {
       "logs parsing now reuses file-level parse cache until mtime/size changes",
       "incident workflow now builds once per refresh window and is reused by /incidents and incident export",
       "incident refresh invalidates only incident-adjacent caches instead of forcing unrelated pages to recompute",
+      "native discovery now reuses split static/runtime snapshots so cold source-truth views avoid repeating unchanged CLI help probes",
+      "incident package and handoff exports now reuse connector-side cached package bundles instead of rebuilding every section on each request",
+      "control capability classification now reuses a dedicated capability bundle for source-truth, exports, and operator summaries",
+      "source-truth now reuses a bundled assembly snapshot instead of asking the page to stitch registry, discovery, probes, and capability sections separately",
+      "cache diagnostics now read cache metadata directly instead of rehydrating every operational snapshot a second time",
     ],
-    pages: ["system", "source-truth", "recovery", "actions", "logs", "scheduler", "incidents", "incident export"],
+    pages: ["system", "source-truth", "recovery", "actions", "logs", "scheduler", "incidents", "office", "incident export", "incident package"],
     remainingExpensiveScopes: [
-      "native OpenClaw CLI discovery still depends on external command latency",
-      "cold source-truth refresh remains the heaviest multi-snapshot path",
+      "gateway probe and other runtime CLI calls still depend on external command latency",
+      "cold source-truth refresh still depends on the underlying module snapshots, but the page no longer duplicates capability and cache-diagnostics work on top",
+      "first log parse after gateway.log changes still scales with local file size",
     ],
     cacheHints: cache
       .filter(
@@ -3817,6 +4667,8 @@ export async function refreshSnapshot(scope: string) {
     invalidateCachedKeys([
       CACHE_PREFIX.endpointProbes,
       CACHE_PREFIX.nativeDiscovery,
+      CACHE_PREFIX.nativeDiscoveryStatic,
+      CACHE_PREFIX.nativeDiscoveryRuntime,
       CACHE_PREFIX.agents,
       CACHE_PREFIX.tasks,
       CACHE_PREFIX.approvals,
@@ -3830,9 +4682,11 @@ export async function refreshSnapshot(scope: string) {
       CACHE_PREFIX.actionHistory,
       CACHE_PREFIX.recoveryHistory,
       CACHE_PREFIX.system,
+      CACHE_PREFIX.capabilityBundle,
       CACHE_PREFIX.sourceTruth,
+      CACHE_PREFIX.sourceTruthBundle,
     ]);
-    return getSourceTruthRegistrySnapshot();
+    return getSourceTruthBundleSnapshot();
   }
 
   if (scope === "recovery") {
@@ -3848,6 +4702,10 @@ export async function refreshSnapshot(scope: string) {
       CACHE_PREFIX.recoveryHistory,
     ]);
     return getRunbooksSnapshot();
+  }
+
+  if (scope === "office") {
+    return refreshOfficeSnapshot();
   }
 
   if (scope === "incidents") {
@@ -3872,8 +4730,12 @@ export async function refreshSnapshot(scope: string) {
   }
 
   if (scope === "scheduler") {
-    invalidateCachedKeys([CACHE_PREFIX.nativeDiscovery, CACHE_PREFIX.schedules]);
+    invalidateCachedKeys([CACHE_PREFIX.schedules]);
     return getSchedulesSnapshot();
+  }
+
+  if (scope === "native-discovery") {
+    return refreshNativeDiscovery();
   }
 
   throw new Error("Unsupported refresh scope.");
@@ -3950,6 +4812,17 @@ export async function pingAgent(id: string) {
     async () => {
       if (id === "main" && capability.controlMode !== "overlay") {
         runOpenClaw(["system", "event", "--text", `Operator ping requested for ${current.name}`, "--mode", "now", "--json"]);
+      } else if (capability.controlMode === "semi-native") {
+        runOpenClaw([
+          "agent",
+          "--agent",
+          id,
+          "--message",
+          `Operational ping for ${current.name}. Reply with a short status and current blocker, or PING_OK if clear.`,
+          "--json",
+          "--timeout",
+          "20",
+        ]);
       }
       const updated: Agent = {
         ...current,
@@ -3964,6 +4837,8 @@ export async function pingAgent(id: string) {
         message:
           id === "main" && capability.controlMode !== "overlay"
             ? `Semi-native ping queued for ${current.name} through the OpenClaw heartbeat event bus.`
+            : capability.controlMode === "semi-native"
+              ? `Semi-native direct-turn ping sent to ${current.name} through the OpenClaw gateway.`
             : `Dashboard overlay recorded a ping for ${current.name}.`,
         sourcePath: capability.sourcePath,
         targetLabel: current.name,
@@ -3971,6 +4846,469 @@ export async function pingAgent(id: string) {
       };
     },
   );
+}
+
+export async function sendAgentMessage(agentId: string, message: string, uiSource?: string) {
+  const agent = await getAgentById(agentId);
+  if (!agent) {
+    throw new Error("Agent not found");
+  }
+  const capability = getActionCapability("send_agent_message") ?? {
+    controlMode: "overlay" as const,
+    sourcePath: `${DB_PATH}::agent`,
+    blockingReason: "Direct agent-turn CLI surface was not discovered.",
+    available: false,
+  };
+  return runAuditedAction(
+    {
+      action: "send_agent_message",
+      targetType: "agent",
+      targetId: agentId,
+      risk: "medium",
+      controlMode: capability.controlMode,
+      sourcePath: capability.sourcePath,
+      targetLabel: agent.name,
+      uiSource,
+    },
+    async () => {
+      if (!capability.available) {
+        const blockingReason = capability.blockingReason ?? "Direct agent-turn CLI surface was not discovered.";
+        writeEvent("agents", "warning", "send_agent_message_blocked", `Operator attempted to send message to ${agent.name} — not delivered, CLI surface unavailable.`, agent.name);
+        return {
+          data: { agentId, message, output: "" },
+          message: `Message not sent to ${agent.name} — agent turn CLI surface is unavailable.`,
+          sourcePath: capability.sourcePath,
+          targetLabel: agent.name,
+          blockingReason,
+          status: "blocked" as const,
+        };
+      }
+      const output = runOpenClaw([
+        "agent",
+        "--agent", agentId,
+        "--message", message,
+        "--json",
+        "--timeout", "20",
+      ]);
+      writeEvent("agents", "info", "send_agent_message", `Operator sent message to ${agent.name}.`, agent.name);
+      return {
+        data: { agentId, message, output },
+        message: `Message delivered to ${agent.name} via gateway CLI.`,
+        sourcePath: capability.sourcePath,
+        targetLabel: agent.name,
+        blockingReason: null,
+      };
+    },
+  );
+}
+
+export type AgentDispatchOutcome = {
+  agentId: string;
+  agentName: string;
+  status: "delivered" | "blocked" | "failed";
+  message: string;
+  output: string;
+  blockingReason: string | null;
+};
+
+export type BroadcastAgentMessageResult = {
+  outcomes: AgentDispatchOutcome[];
+  delivered: number;
+  blocked: number;
+  failed: number;
+};
+
+export async function broadcastAgentMessage(
+  agentIds: string[],
+  message: string,
+  uiSource?: string,
+): Promise<BroadcastAgentMessageResult> {
+  // Pre-fetch agent names so we can label outcomes regardless of result type
+  const agentNameById = new Map<string, string>();
+  await Promise.all(
+    agentIds.map(async (id) => {
+      const agent = await getAgentById(id);
+      agentNameById.set(id, agent?.name ?? id);
+    }),
+  );
+
+  const settled = await Promise.allSettled(
+    agentIds.map((id) => sendAgentMessage(id, message, uiSource)),
+  );
+
+  const outcomes: AgentDispatchOutcome[] = settled.map((result, i) => {
+    const agentId = agentIds[i];
+    const agentName = agentNameById.get(agentId) ?? agentId;
+    if (result.status === "fulfilled") {
+      const r = result.value;
+      const isBlocked = r.status === "blocked" || Boolean(r.blockingReason);
+      const data = r.data as { output?: string } | undefined;
+      return {
+        agentId,
+        agentName,
+        status: isBlocked ? "blocked" : "delivered",
+        message: r.message,
+        output: data?.output ?? "",
+        blockingReason: r.blockingReason ?? null,
+      };
+    } else {
+      return {
+        agentId,
+        agentName,
+        status: "failed",
+        message: result.reason instanceof Error ? result.reason.message : String(result.reason),
+        output: "",
+        blockingReason: null,
+      };
+    }
+  });
+
+  const delivered = outcomes.filter((o) => o.status === "delivered").length;
+  const blocked = outcomes.filter((o) => o.status === "blocked").length;
+  const failed = outcomes.filter((o) => o.status === "failed").length;
+
+  writeEvent(
+    "agents",
+    failed > 0 || blocked === agentIds.length ? "warning" : "info",
+    "broadcast_agent_message",
+    `Operator broadcast to ${agentIds.length} agent(s): ${delivered} delivered, ${blocked} blocked, ${failed} failed.`,
+    agentIds.join(","),
+  );
+
+  return { outcomes, delivered, blocked, failed };
+}
+
+// ── Task execution history helpers ──────────────────────────────────────────
+
+function countTaskExecutions(taskId: string): number {
+  const row = database()
+    .prepare("SELECT COUNT(*) as count FROM task_execution WHERE task_id = ?")
+    .get(taskId) as { count: number };
+  return row.count;
+}
+
+function writeTaskExecution(exec: {
+  taskId: string;
+  agentId: string;
+  attempt: number;
+  status: TaskExecutionStatus;
+  output: string | null;
+  error: string | null;
+  dispatchedAt: string;
+  completedAt: string | null;
+}): void {
+  const { summary, outcome } = normalizeExecutionOutput(exec.output, exec.error, exec.status);
+  database()
+    .prepare(
+      "INSERT INTO task_execution (id, task_id, agent_id, attempt, status, output, error, summary, outcome, dispatched_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .run(
+      uid("exec"),
+      exec.taskId,
+      exec.agentId,
+      exec.attempt,
+      exec.status,
+      exec.output,
+      exec.error,
+      summary,
+      outcome,
+      exec.dispatchedAt,
+      exec.completedAt,
+    );
+}
+
+export function getTaskExecutions(taskId: string): TaskExecution[] {
+  return queryMany<TaskExecution>(
+    "SELECT * FROM task_execution WHERE task_id = ? ORDER BY dispatched_at DESC",
+    [taskId],
+  );
+}
+
+export async function dispatchTaskToAgent(taskId: string, uiSource?: string) {
+  const capability = getActionCapability("dispatch_task") ?? {
+    controlMode: "overlay" as const,
+    sourcePath: `${DB_PATH}::task`,
+    blockingReason: "Agent-turn CLI surface was not discovered.",
+    available: false,
+  };
+  return runAuditedAction(
+    {
+      action: "dispatch_task",
+      targetType: "task",
+      targetId: taskId,
+      risk: "medium",
+      controlMode: capability.controlMode,
+      sourcePath: capability.sourcePath,
+      uiSource,
+    },
+    async () => {
+      const task = ensureTaskRecord(taskId);
+      if (!task) throw new Error("Task not found.");
+      if (!task.assigned_agent) {
+        throw new Error("Task has no assigned agent — assign an agent before dispatching.");
+      }
+
+      const attempt = countTaskExecutions(taskId) + 1;
+      const dispatchedAt = timestamp();
+
+      if (!capability.available) {
+        const blockingReason = capability.blockingReason ?? "Agent-turn CLI surface was not discovered.";
+        writeTaskExecution({
+          taskId,
+          agentId: task.assigned_agent,
+          attempt,
+          status: "blocked",
+          output: null,
+          error: blockingReason,
+          dispatchedAt,
+          completedAt: dispatchedAt,
+        });
+        writeEvent("tasks", "warning", "dispatch_task_blocked",
+          `Operator attempted to dispatch '${task.title}' to ${task.assigned_agent} — CLI surface unavailable.`,
+          task.assigned_agent, taskId);
+        return {
+          data: { taskId, agentId: task.assigned_agent, output: "", attempt },
+          message: `Task not dispatched — agent CLI surface is unavailable.`,
+          sourcePath: capability.sourcePath,
+          targetLabel: task.title,
+          blockingReason,
+          status: "blocked" as const,
+        };
+      }
+
+      const instruction = [
+        `You have been assigned the following task. Complete it and respond with your result.`,
+        ``,
+        `Task: ${task.title}`,
+        ``,
+        task.description,
+      ].join("\n");
+
+      let output: string;
+      try {
+        output = runOpenClaw([
+          "agent",
+          "--agent", task.assigned_agent,
+          "--message", instruction,
+          "--json",
+          "--timeout", "60",
+        ]);
+      } catch (err) {
+        const completedAt = timestamp();
+        const errMsg = err instanceof Error ? err.message : "Agent execution failed.";
+        database()
+          .prepare("UPDATE task SET status = 'failed', last_error = ?, result = NULL, updated_at = ? WHERE id = ?")
+          .run(errMsg, completedAt, taskId);
+        writeTaskExecution({
+          taskId,
+          agentId: task.assigned_agent,
+          attempt,
+          status: "failed",
+          output: null,
+          error: errMsg,
+          dispatchedAt,
+          completedAt,
+        });
+        writeEvent("tasks", "error", "dispatch_task_failed",
+          `Task '${task.title}' dispatch to ${task.assigned_agent} failed: ${errMsg}`,
+          task.assigned_agent, taskId);
+        return {
+          data: { taskId, agentId: task.assigned_agent, output: "", attempt },
+          message: `Task dispatch failed: ${errMsg}`,
+          sourcePath: capability.sourcePath,
+          targetLabel: task.title,
+          blockingReason: errMsg,
+          status: "failed" as const,
+        };
+      }
+
+      const completedAt = timestamp();
+      database()
+        .prepare("UPDATE task SET status = 'done', last_error = NULL, result = ?, updated_at = ? WHERE id = ?")
+        .run(output, completedAt, taskId);
+      writeTaskExecution({
+        taskId,
+        agentId: task.assigned_agent,
+        attempt,
+        status: "done",
+        output,
+        error: null,
+        dispatchedAt,
+        completedAt,
+      });
+      writeEvent("tasks", "info", "dispatch_task_done",
+        `Task '${task.title}' completed by ${task.assigned_agent} (attempt ${attempt}).`,
+        task.assigned_agent, taskId);
+
+      return {
+        data: { taskId, agentId: task.assigned_agent, output, attempt },
+        message: `Task '${task.title}' dispatched and completed by ${task.assigned_agent} (attempt ${attempt}).`,
+        sourcePath: capability.sourcePath,
+        targetLabel: task.title,
+        blockingReason: null,
+      };
+    },
+  );
+}
+
+// --- Async execution v2 ---
+
+export async function dispatchTaskQueued(taskId: string, uiSource?: string) {
+  const capability = getActionCapability("dispatch_task") ?? {
+    controlMode: "overlay" as const,
+    sourcePath: `${DB_PATH}::task`,
+    blockingReason: "Agent-turn CLI surface was not discovered.",
+    available: false,
+  };
+  return runAuditedAction(
+    {
+      action: "dispatch_task",
+      targetType: "task",
+      targetId: taskId,
+      risk: "medium",
+      controlMode: capability.controlMode,
+      sourcePath: capability.sourcePath,
+      uiSource,
+    },
+    async () => {
+      const task = ensureTaskRecord(taskId);
+      if (!task) throw new Error("Task not found.");
+      if (!task.assigned_agent) {
+        throw new Error("Task has no assigned agent — assign an agent before dispatching.");
+      }
+
+      const attempt = countTaskExecutions(taskId) + 1;
+      const dispatchedAt = timestamp();
+
+      if (!capability.available) {
+        const blockingReason = capability.blockingReason ?? "Agent-turn CLI surface was not discovered.";
+        writeTaskExecution({
+          taskId,
+          agentId: task.assigned_agent,
+          attempt,
+          status: "blocked",
+          output: null,
+          error: blockingReason,
+          dispatchedAt,
+          completedAt: dispatchedAt,
+        });
+        writeEvent("tasks", "warning", "dispatch_task_blocked",
+          `Operator attempted to dispatch '${task.title}' to ${task.assigned_agent} — CLI surface unavailable.`,
+          task.assigned_agent, taskId);
+        return {
+          data: { taskId, agentId: task.assigned_agent, output: "", attempt },
+          message: `Task not dispatched — agent CLI surface is unavailable.`,
+          sourcePath: capability.sourcePath,
+          targetLabel: task.title,
+          blockingReason,
+          status: "blocked" as const,
+        };
+      }
+
+      // Set task status to queued and record the execution row atomically.
+      // Both writes must succeed together — if the process dies between them the
+      // task would be stuck in 'queued' with no execution row and backgroundExecuteTask
+      // would bail forever at the !execRow guard.
+      const agentId = task.assigned_agent;
+      database().transaction(() => {
+        database()
+          .prepare("UPDATE task SET status = 'queued', last_error = NULL, updated_at = ? WHERE id = ?")
+          .run(dispatchedAt, taskId);
+        writeTaskExecution({
+          taskId,
+          agentId,
+          attempt,
+          status: "queued",
+          output: null,
+          error: null,
+          dispatchedAt,
+          completedAt: null,
+        });
+      })();
+      writeEvent("tasks", "info", "dispatch_task_queued",
+        `Task '${task.title}' queued for ${task.assigned_agent} (attempt ${attempt}).`,
+        task.assigned_agent, taskId);
+
+      return {
+        data: { taskId, agentId: task.assigned_agent, output: "", attempt },
+        message: `Task '${task.title}' queued for ${task.assigned_agent}.`,
+        sourcePath: capability.sourcePath,
+        targetLabel: task.title,
+        blockingReason: null,
+        status: "queued" as const,
+      };
+    },
+  );
+}
+
+export async function backgroundExecuteTask(taskId: string): Promise<void> {
+  // Find the queued execution row for this task
+  const execRow = database()
+    .prepare("SELECT * FROM task_execution WHERE task_id = ? AND status = 'queued' ORDER BY dispatched_at DESC LIMIT 1")
+    .get(taskId) as (TaskExecution & { agent_id: string; dispatched_at: string }) | undefined;
+  if (!execRow) return;
+
+  const task = ensureTaskRecord(taskId);
+  if (!task || task.status !== "queued") return;
+
+  const agentId = execRow.agent_id;
+  const now = timestamp();
+
+  // Mark as running
+  database()
+    .prepare("UPDATE task SET status = 'running', updated_at = ? WHERE id = ?")
+    .run(now, taskId);
+  database()
+    .prepare("UPDATE task_execution SET status = 'running' WHERE id = ?")
+    .run(execRow.id);
+  writeEvent("tasks", "info", "dispatch_task_running",
+    `Task '${task.title}' is now running on ${agentId}.`,
+    agentId, taskId);
+
+  const instruction = [
+    `You have been assigned the following task. Complete it and respond with your result.`,
+    ``,
+    `Task: ${task.title}`,
+    ``,
+    task.description,
+  ].join("\n");
+
+  let output: string;
+  try {
+    output = await runOpenClawAsync([
+      "agent",
+      "--agent", agentId,
+      "--message", instruction,
+      "--json",
+      "--timeout", "60",
+    ]);
+  } catch (err) {
+    const completedAt = timestamp();
+    const errMsg = err instanceof Error ? err.message : "Agent execution failed.";
+    const { summary: errSummary, outcome: errOutcome } = normalizeExecutionOutput(null, errMsg, "failed");
+    database()
+      .prepare("UPDATE task SET status = 'failed', last_error = ?, result = NULL, updated_at = ? WHERE id = ?")
+      .run(errMsg, completedAt, taskId);
+    database()
+      .prepare("UPDATE task_execution SET status = 'failed', error = ?, summary = ?, outcome = ?, completed_at = ? WHERE id = ?")
+      .run(errMsg, errSummary, errOutcome, completedAt, execRow.id);
+    writeEvent("tasks", "error", "dispatch_task_failed",
+      `Task '${task.title}' dispatch to ${agentId} failed: ${errMsg}`,
+      agentId, taskId);
+    return;
+  }
+
+  const completedAt = timestamp();
+  const { summary: doneSummary, outcome: doneOutcome } = normalizeExecutionOutput(output, null, "done");
+  database()
+    .prepare("UPDATE task SET status = 'done', last_error = NULL, result = ?, updated_at = ? WHERE id = ?")
+    .run(output, completedAt, taskId);
+  database()
+    .prepare("UPDATE task_execution SET status = 'done', output = ?, summary = ?, outcome = ?, completed_at = ? WHERE id = ?")
+    .run(output, doneSummary, doneOutcome, completedAt, execRow.id);
+  writeEvent("tasks", "info", "dispatch_task_done",
+    `Task '${task.title}' completed by ${agentId} (attempt ${execRow.attempt}).`,
+    agentId, taskId);
 }
 
 export async function pauseAgent(id: string) {
@@ -4090,7 +5428,7 @@ export async function createTask(input: {
   );
 }
 
-export async function updateTaskStatus(taskId: string, status: TaskStatus) {
+export async function updateTaskStatus(taskId: string, status: TaskStatus, uiSource?: string) {
   return runAuditedAction(
     {
       action: "update_task_status",
@@ -4099,6 +5437,7 @@ export async function updateTaskStatus(taskId: string, status: TaskStatus) {
       risk: status === "failed" ? "high" : "medium",
       controlMode: "overlay",
       sourcePath: `${DB_PATH}::task`,
+      uiSource,
     },
     async () => {
       const task = ensureTaskRecord(taskId);
@@ -4117,7 +5456,7 @@ export async function updateTaskStatus(taskId: string, status: TaskStatus) {
   );
 }
 
-export async function assignTask(taskId: string, agentId: string) {
+export async function assignTask(taskId: string, agentId: string, uiSource?: string) {
   return runAuditedAction(
     {
       action: "assign_task",
@@ -4126,6 +5465,7 @@ export async function assignTask(taskId: string, agentId: string) {
       risk: "low",
       controlMode: "overlay",
       sourcePath: `${DB_PATH}::task`,
+      uiSource,
     },
     async () => {
       const current = ensureTaskRecord(taskId);
@@ -4145,7 +5485,7 @@ export async function assignTask(taskId: string, agentId: string) {
   );
 }
 
-export async function rerunTask(taskId: string) {
+export async function rerunTask(taskId: string, uiSource?: string) {
   const capability = getActionCapability("rerun_task", { targetId: taskId }) ?? {
     controlMode: "overlay" as const,
     sourcePath: `${DB_PATH}::task`,
@@ -4159,6 +5499,7 @@ export async function rerunTask(taskId: string) {
       risk: "medium",
       controlMode: capability.controlMode,
       sourcePath: capability.sourcePath,
+      uiSource,
     },
     async () => {
       const task = ensureTaskRecord(taskId);
@@ -4181,7 +5522,7 @@ export async function rerunTask(taskId: string) {
   );
 }
 
-export async function killTask(taskId: string) {
+export async function killTask(taskId: string, uiSource?: string) {
   const capability = getActionCapability("kill_task", { targetId: taskId }) ?? {
     controlMode: "overlay" as const,
     sourcePath: `${DB_PATH}::task`,
@@ -4195,6 +5536,7 @@ export async function killTask(taskId: string) {
       risk: "high",
       controlMode: capability.controlMode,
       sourcePath: capability.sourcePath,
+      uiSource,
     },
     async () => {
       const task = ensureTaskRecord(taskId);
@@ -4216,6 +5558,61 @@ export async function killTask(taskId: string) {
   );
 }
 
+export async function recoverTask(taskId: string, uiSource?: string) {
+  const capability = getActionCapability("recover_task") ?? {
+    controlMode: "overlay" as const,
+    sourcePath: `${DB_PATH}::task`,
+    blockingReason: null,
+  };
+  return runAuditedAction(
+    {
+      action: "recover_task",
+      targetType: "task",
+      targetId: taskId,
+      risk: "medium",
+      controlMode: capability.controlMode,
+      sourcePath: capability.sourcePath,
+      uiSource,
+    },
+    async () => {
+      const task = ensureTaskRecord(taskId);
+      if (!task) throw new Error("Task not found.");
+      if (task.status !== "queued" && task.status !== "running") {
+        throw new Error(
+          `Task is not stuck — current status is '${task.status}'. Recovery only applies to queued or running tasks.`,
+        );
+      }
+      const now = timestamp();
+      const errorMsg = "Recovered from stuck state by operator.";
+      // Close any open execution row for this task (queued or running with no completed_at)
+      database()
+        .prepare(
+          "UPDATE task_execution SET status = 'failed', error = ?, completed_at = ? WHERE task_id = ? AND (status = 'queued' OR status = 'running')",
+        )
+        .run(errorMsg, now, taskId);
+      // Mark task failed
+      database()
+        .prepare("UPDATE task SET status = 'failed', last_error = ?, result = NULL, updated_at = ? WHERE id = ?")
+        .run(errorMsg, now, taskId);
+      writeEvent(
+        "tasks",
+        "warning",
+        "recover_task",
+        `Task '${task.title}' recovered from stuck '${task.status}' state by operator.`,
+        null,
+        taskId,
+      );
+      return {
+        data: await getTaskById(taskId),
+        message: `Task '${task.title}' recovered: marked failed from '${task.status}' state.`,
+        sourcePath: capability.sourcePath,
+        blockingReason: null,
+        targetLabel: task.title,
+      };
+    },
+  );
+}
+
 export async function getApprovals() {
   return (await getApprovalsSnapshot()).data;
 }
@@ -4224,7 +5621,7 @@ export async function getApprovalById(id: string) {
   return queryOne<Approval>("SELECT * FROM approval WHERE id = ?", [id]) ?? null;
 }
 
-export async function approveRequest(id: string) {
+export async function approveRequest(id: string, uiSource?: string) {
   const approval = await getApprovalById(id);
   if (!approval) {
     throw new Error("Approval not found");
@@ -4239,6 +5636,8 @@ export async function approveRequest(id: string) {
       controlMode: "overlay",
       sourcePath: `${DB_PATH}::approval`,
       targetLabel: approval.action_type,
+      uiSource,
+      idempotencyKey: `approve_request:${id}`,
     },
     async () => {
       if (approval.status !== "pending") {
@@ -4246,7 +5645,14 @@ export async function approveRequest(id: string) {
       }
       database().prepare("UPDATE approval SET status = 'approved', decided_at = ? WHERE id = ?").run(timestamp(), id);
       if (approval.task_id) {
-        updateTaskAndLog(approval.task_id, "in_progress", "operator", "Task released after approval.");
+        const linkedTask = ensureTaskRecord(approval.task_id);
+        // Only release to in_progress when no agent is assigned; if an agent is assigned
+        // the route's dispatchTaskQueued call will set 'queued' atomically — writing
+        // in_progress here would create a redundant audit + event row that is immediately
+        // superseded, producing noise without any observable state value.
+        if (!linkedTask?.assigned_agent) {
+          updateTaskAndLog(approval.task_id, "in_progress", "operator", "Task released after approval.");
+        }
       }
       writeEvent("approvals", "info", "approval_granted", `Approval ${id} approved.`, approval.agent, approval.task_id);
       return {
@@ -4260,7 +5666,7 @@ export async function approveRequest(id: string) {
   );
 }
 
-export async function rejectRequest(id: string) {
+export async function rejectRequest(id: string, uiSource?: string) {
   const approval = await getApprovalById(id);
   if (!approval) {
     throw new Error("Approval not found");
@@ -4275,6 +5681,8 @@ export async function rejectRequest(id: string) {
       controlMode: "overlay",
       sourcePath: `${DB_PATH}::approval`,
       targetLabel: approval.action_type,
+      uiSource,
+      idempotencyKey: `reject_request:${id}`,
     },
     async () => {
       if (approval.status !== "pending") {
@@ -4297,6 +5705,69 @@ export async function rejectRequest(id: string) {
   );
 }
 
+function isNativeCronSchedule(scheduleId: string) {
+  return !scheduleId.startsWith("heartbeat-") && scheduleId !== "runtime-health-monitor";
+}
+
+function validateScheduleSpecifier(kind: "cron" | "interval", value: string) {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    throw new Error("Schedule value is required.");
+  }
+  if (kind === "interval" && !parseIntervalMs(trimmed)) {
+    throw new Error("Interval schedule must be a duration like 10m or 1h.");
+  }
+  if (kind === "cron") {
+    const parts = trimmed.split(/\s+/).filter(Boolean);
+    if (parts.length !== 5 && parts.length !== 6) {
+      throw new Error("Cron schedule must use a 5-field or 6-field expression.");
+    }
+  }
+  return trimmed;
+}
+
+function normalizeScheduleRunHistoryRows(data: unknown): ScheduleRunHistoryEntry[] {
+  const rows = Array.isArray(data)
+    ? data
+    : Array.isArray((data as { runs?: unknown[] } | null | undefined)?.runs)
+      ? ((data as { runs?: unknown[] }).runs ?? [])
+      : [];
+
+  return rows.slice(0, 20).map((row, index) => {
+    const item = (row ?? {}) as Record<string, unknown>;
+    const timestampValue = [
+      item.startedAt,
+      item.startAt,
+      item.timestamp,
+      item.ts,
+      item.createdAt,
+      item.endedAt,
+    ].find((value) => typeof value === "string" || typeof value === "number");
+    const timestamp =
+      typeof timestampValue === "number"
+        ? normalizeIsoFromMillis(timestampValue)
+        : typeof timestampValue === "string"
+          ? timestampValue
+          : null;
+    const status = [item.status, item.result, item.outcome, item.state].find((value) => typeof value === "string");
+    const error = [item.error, item.lastError, item.message].find((value) => typeof value === "string");
+    const duration = [item.durationMs, item.elapsedMs].find((value) => typeof value === "number");
+    const summary =
+      (typeof item.summary === "string" && item.summary) ||
+      (typeof error === "string" && error) ||
+      JSON.stringify(item).slice(0, 220);
+
+    return {
+      id: typeof item.id === "string" ? item.id : `run-${index + 1}`,
+      timestamp,
+      status: typeof status === "string" ? status : null,
+      summary,
+      durationMs: typeof duration === "number" ? duration : null,
+      error: typeof error === "string" ? error : null,
+    } satisfies ScheduleRunHistoryEntry;
+  });
+}
+
 export async function getSchedules() {
   return (await getSchedulesSnapshot()).data;
 }
@@ -4305,7 +5776,140 @@ export async function getScheduleById(id: string) {
   return (await getSchedules()).find((schedule) => schedule.id === id) ?? null;
 }
 
-export async function runJobNow(jobId: string) {
+export async function createSchedulerJob(input: {
+  name: string;
+  agentId: string;
+  scheduleKind: "cron" | "interval";
+  scheduleValue: string;
+  payloadMode: "system-event" | "agent-message";
+  payload: string;
+  description?: string;
+  disabled?: boolean;
+}) {
+  const capability = getControlCapabilityMap().scheduler_create;
+  if (!capability.available) {
+    throw new Error(capability.blockingReason ?? "Native scheduler create is unavailable.");
+  }
+
+  const name = input.name.trim();
+  const agentId = input.agentId.trim();
+  const payload = input.payload.trim();
+  if (!name) {
+    throw new Error("Schedule name is required.");
+  }
+  if (!payload) {
+    throw new Error("A system event or agent message payload is required.");
+  }
+  if (!getConfiguredAgents().some((agent) => agent.id === agentId)) {
+    throw new Error("Agent id is not configured in the local OpenClaw config.");
+  }
+  const scheduleValue = validateScheduleSpecifier(input.scheduleKind, input.scheduleValue);
+
+  return runAuditedAction(
+    {
+      action: "scheduler_create",
+      targetType: "schedule",
+      targetId: name,
+      targetLabel: name,
+      risk: "medium",
+      controlMode: capability.controlMode,
+      sourcePath: capability.sourcePath,
+    },
+    async () => {
+      const args = ["cron", "add", "--json", "--name", name];
+      if (input.scheduleKind === "cron") {
+        args.push("--cron", scheduleValue);
+      } else {
+        args.push("--every", scheduleValue);
+      }
+      if (input.payloadMode === "system-event") {
+        args.push("--system-event", payload);
+      } else {
+        args.push("--agent", agentId, "--message", payload);
+      }
+      if (input.description?.trim()) {
+        args.push("--description", input.description.trim());
+      }
+      if (input.disabled) {
+        args.push("--disabled");
+      }
+
+      const created = runOpenClawJson<Record<string, unknown>>(args);
+      invalidateOperationalSnapshots([CACHE_PREFIX.schedules, CACHE_PREFIX.nativeDiscoveryRuntime, CACHE_PREFIX.nativeDiscovery]);
+      const schedules = await getSchedules();
+      const createdId = typeof created.id === "string" ? created.id : null;
+      const createdSchedule = createdId ? schedules.find((schedule) => schedule.id === createdId) ?? null : null;
+      writeEvent("scheduler", "info", "create_job", `Native scheduler job ${createdId ?? name} created.`);
+
+      return {
+        data: createdSchedule ?? created,
+        message: `Native OpenClaw scheduler job ${createdId ?? name} was created.`,
+        sourcePath: capability.sourcePath,
+        targetLabel: name,
+      };
+    },
+  );
+}
+
+export async function removeSchedulerJob(jobId: string, uiSource?: string) {
+  const schedule = await getScheduleById(jobId);
+  if (!schedule) {
+    throw new Error("Schedule not found");
+  }
+  if (!isNativeCronSchedule(jobId)) {
+    throw new Error("Only real native cron jobs can be removed from the dashboard.");
+  }
+
+  const capability = getControlCapabilityMap().scheduler_remove;
+  if (!capability.available) {
+    throw new Error(capability.blockingReason ?? "Native scheduler remove is unavailable.");
+  }
+
+  return runAuditedAction(
+    {
+      action: "scheduler_remove",
+      targetType: "schedule",
+      targetId: jobId,
+      targetLabel: schedule.name,
+      risk: "high",
+      controlMode: capability.controlMode,
+      sourcePath: capability.sourcePath,
+      uiSource,
+      idempotencyKey: `scheduler_remove:${jobId}`,
+    },
+    async () => {
+      runOpenClaw(["cron", "rm", jobId, "--json"]);
+      deleteScheduleRecord(jobId);
+      invalidateOperationalSnapshots([CACHE_PREFIX.schedules, CACHE_PREFIX.nativeDiscoveryRuntime, CACHE_PREFIX.nativeDiscovery]);
+      writeEvent("scheduler", "warning", "remove_job", `Native scheduler job ${jobId} removed.`);
+
+      return {
+        data: { id: jobId },
+        message: `Native OpenClaw scheduler job ${jobId} was removed.`,
+        sourcePath: capability.sourcePath,
+        targetLabel: schedule.name,
+      };
+    },
+  );
+}
+
+export async function getScheduleRunHistory(jobId: string, limit = 5): Promise<ScheduleRunHistoryEntry[]> {
+  if (!isNativeCronSchedule(jobId)) {
+    return [];
+  }
+  const capability = getControlCapabilityMap().cron_run_history;
+  if (!capability.available) {
+    return [];
+  }
+
+  const result = tryRunOpenClawJson<unknown>(["cron", "runs", "--id", jobId, "--limit", String(Math.max(limit, 1))]);
+  if (!result.ok) {
+    return [];
+  }
+  return normalizeScheduleRunHistoryRows(result.data);
+}
+
+export async function runJobNow(jobId: string, uiSource?: string) {
   const schedule = await getScheduleById(jobId);
   if (!schedule) {
     throw new Error("Schedule not found");
@@ -4325,6 +5929,7 @@ export async function runJobNow(jobId: string) {
       controlMode: capability.controlMode,
       sourcePath: capability.sourcePath,
       targetLabel: schedule.name,
+      uiSource,
     },
     async () => {
       if (jobId.startsWith("heartbeat-main")) {
@@ -4363,7 +5968,7 @@ export async function runJobNow(jobId: string) {
   );
 }
 
-export async function toggleJob(jobId: string, enabled: boolean) {
+export async function toggleJob(jobId: string, enabled: boolean, uiSource?: string) {
   const schedule = await getScheduleById(jobId);
   if (!schedule) {
     throw new Error("Schedule not found");
@@ -4383,6 +5988,7 @@ export async function toggleJob(jobId: string, enabled: boolean) {
       controlMode: capability.controlMode,
       sourcePath: capability.sourcePath,
       targetLabel: schedule.name,
+      uiSource,
     },
     async () => {
       if (jobId.startsWith("heartbeat-main") && capability.controlMode === "semi-native") {
@@ -4506,6 +6112,397 @@ export async function getIncidentById(id: string) {
   return (await getIncidents()).find((incident) => incident.id === id) ?? null;
 }
 
+function officeTaskPriority(task: Task) {
+  const order: Record<Task["status"], number> = {
+    failed: 0,
+    blocked: 1,
+    waiting_approval: 2,
+    running: 2,
+    queued: 3,
+    in_progress: 3,
+    backlog: 4,
+    done: 5,
+  };
+  return order[task.status];
+}
+
+function officeIncidentPriority(incident: Incident) {
+  const severityOrder: Record<Incident["severity"], number> = {
+    critical: 0,
+    high: 1,
+    medium: 2,
+    low: 3,
+  };
+  return severityOrder[incident.severity];
+}
+
+function isActiveIncident(incident: Incident) {
+  return incident.status !== "resolved";
+}
+
+function summarizeOfficeTask(task: Task | null): OfficeTaskSummary | null {
+  if (!task) {
+    return null;
+  }
+  return {
+    id: task.id,
+    title: task.title,
+    status: task.status,
+    updatedAt: task.updated_at,
+    riskLevel: task.risk_level,
+  };
+}
+
+function summarizeOfficeIncident(incident: Incident | null): OfficeIncidentSummary | null {
+  if (!incident) {
+    return null;
+  }
+  return {
+    id: incident.id,
+    title: incident.title,
+    status: incident.status,
+    severity: incident.severity,
+    updatedAt: incident.updated_at,
+    owner: incident.owner,
+    acknowledged: Boolean(incident.acknowledged_at),
+  };
+}
+
+function summarizeOfficeAction(action: AuditLog | null): OfficeActionSummary | null {
+  if (!action) {
+    return null;
+  }
+  return {
+    id: action.id,
+    action: action.action,
+    status: action.status ?? "completed",
+    controlMode: action.control_mode ?? "overlay",
+    timestamp: action.timestamp,
+    targetType: action.target_type,
+    targetId: action.target_id,
+    targetLabel: action.target_label ?? null,
+  };
+}
+
+const OFFICE_RECOVERY_ACTIONS = new Set([
+  "acknowledge_incident",
+  "set_incident_owner",
+  "add_incident_note",
+  "set_incident_status",
+  "resolve_incident",
+  "ping_agent",
+  "pause_agent",
+  "run_doctor",
+  "restart_gateway",
+  "set_control_state",
+]);
+
+function isOfficeRecoveryAction(
+  action: AuditLog | null,
+  agentId: string,
+  taskId: string | null,
+  incidentId: string | null,
+) {
+  if (!action || !OFFICE_RECOVERY_ACTIONS.has(action.action)) {
+    return false;
+  }
+  const ageMs = nowMs() - new Date(action.timestamp).getTime();
+  if (ageMs > 90 * 60_000) {
+    return false;
+  }
+  if (action.target_type === "agent" && action.target_id === agentId) {
+    return true;
+  }
+  if (taskId && action.target_type === "task" && action.target_id === taskId) {
+    return true;
+  }
+  if (incidentId && action.target_type === "incident" && action.target_id === incidentId) {
+    return true;
+  }
+  return action.target_type === "system" && ["run_doctor", "restart_gateway", "set_control_state"].includes(action.action);
+}
+
+function deriveOfficeStatus(input: {
+  agent: Agent;
+  recentTask: Task | null;
+  recentIncident: Incident | null;
+  recentAction: AuditLog | null;
+  recentLog: EventLog | null;
+}): OfficePresenceStatus {
+  const { agent, recentTask, recentIncident, recentAction, recentLog } = input;
+  const recentLogAgeMs = recentLog ? nowMs() - new Date(recentLog.timestamp).getTime() : Number.POSITIVE_INFINITY;
+  const recentActionAgeMs = recentAction ? nowMs() - new Date(recentAction.timestamp).getTime() : Number.POSITIVE_INFINITY;
+  const lastActiveAgeMs = nowMs() - new Date(agent.last_active).getTime();
+  const hasRecentSignal = recentActionAgeMs <= 20 * 60_000 || recentLogAgeMs <= 20 * 60_000 || lastActiveAgeMs <= 20 * 60_000;
+  const hasActiveIncident = Boolean(recentIncident && isActiveIncident(recentIncident));
+  const hasFailedTask = recentTask?.status === "failed";
+  const hasSevereLog = Boolean(recentLog && recentLogAgeMs <= 6 * 60 * 60_000 && ["warning", "error", "critical"].includes(recentLog.severity));
+  const underAttention = agent.status === "degraded" || hasActiveIncident || hasFailedTask || hasSevereLog;
+  const recoveryInMotion = isOfficeRecoveryAction(recentAction, agent.id, recentTask?.id ?? null, recentIncident?.id ?? null);
+
+  if (agent.status === "offline") {
+    return "offline";
+  }
+  if (agent.status === "paused") {
+    return "waiting";
+  }
+  if (underAttention && recoveryInMotion) {
+    return "recovery";
+  }
+  if (agent.status === "degraded") {
+    return "warning";
+  }
+  if (hasActiveIncident) {
+    return "warning";
+  }
+  if (hasFailedTask) {
+    return "warning";
+  }
+  if (hasSevereLog) {
+    return "warning";
+  }
+  if (recentTask?.status === "waiting_approval" || recentTask?.status === "blocked") {
+    return "waiting";
+  }
+  if (recentTask?.status === "in_progress" || hasRecentSignal) {
+    return "working";
+  }
+  if (agent.status === "idle") {
+    return "idle";
+  }
+  return "working";
+}
+
+function deriveOfficeZone(agentId: string, officeStatus: OfficePresenceStatus): OfficeZoneId {
+  if (officeStatus === "warning" || officeStatus === "recovery") {
+    return "incident-recovery";
+  }
+  if (officeStatus === "idle" || officeStatus === "offline") {
+    return "idle-offline";
+  }
+  if (agentId === "main") {
+    return "control-desk";
+  }
+  if (agentId === "reviewer") {
+    return "review-desk";
+  }
+  if (agentId === "sprinter") {
+    return "sprint-desk";
+  }
+  return "build-desk";
+}
+
+function sortOfficeAgents(a: AgentOfficeState, b: AgentOfficeState) {
+  const zoneOrder: Record<OfficeZoneId, number> = {
+    "control-desk": 0,
+    "build-desk": 1,
+    "review-desk": 2,
+    "sprint-desk": 3,
+    "incident-recovery": 4,
+    "idle-offline": 5,
+  };
+  const statusOrder: Record<OfficePresenceStatus, number> = {
+    recovery: 0,
+    warning: 1,
+    working: 2,
+    waiting: 3,
+    idle: 4,
+    offline: 5,
+  };
+  const coreOrder = new Map<string, number>(CORE_AGENT_IDS.map((id, index) => [id, index]));
+  const zoneDiff = zoneOrder[a.zoneId] - zoneOrder[b.zoneId];
+  if (zoneDiff !== 0) {
+    return zoneDiff;
+  }
+  const statusDiff = statusOrder[a.officeStatus] - statusOrder[b.officeStatus];
+  if (statusDiff !== 0) {
+    return statusDiff;
+  }
+  const coreDiff = (coreOrder.get(a.agent.id) ?? Number.MAX_SAFE_INTEGER) - (coreOrder.get(b.agent.id) ?? Number.MAX_SAFE_INTEGER);
+  if (coreDiff !== 0) {
+    return coreDiff;
+  }
+  return a.agent.name.localeCompare(b.agent.name);
+}
+
+async function computeOfficeSnapshot(): Promise<ModuleSnapshot<OfficeSnapshot>> {
+  const [agentsSnapshot, tasksSnapshot, incidentsSnapshot, actionsSnapshot, logsSnapshot] = await Promise.all([
+    getAgentsSnapshot(),
+    getTasksSnapshot(),
+    getIncidentsSnapshot(),
+    getActionHistorySnapshot(),
+    getLogsSnapshot(),
+  ]);
+  const agents = agentsSnapshot.data;
+  const tasks = tasksSnapshot.data;
+  const incidents = incidentsSnapshot.data;
+  const actions = actionsSnapshot.data;
+  const logs = logsSnapshot.data;
+
+  const officeAgents = agents
+    .map((agent) => {
+      const agentTasks = tasks
+        .filter((task) => task.assigned_agent === agent.id)
+        .sort((a, b) => {
+          const priorityDiff = officeTaskPriority(a) - officeTaskPriority(b);
+          return priorityDiff !== 0 ? priorityDiff : b.updated_at.localeCompare(a.updated_at);
+        });
+      const taskIds = new Set(agentTasks.map((task) => task.id));
+      const agentIncidents = incidents
+        .filter((incident) => incident.related_agent === agent.id || (incident.related_task ? taskIds.has(incident.related_task) : false))
+        .sort((a, b) => {
+          if (isActiveIncident(a) !== isActiveIncident(b)) {
+            return isActiveIncident(a) ? -1 : 1;
+          }
+          const severityDiff = officeIncidentPriority(a) - officeIncidentPriority(b);
+          return severityDiff !== 0 ? severityDiff : b.updated_at.localeCompare(a.updated_at);
+        });
+      const incidentIds = new Set(agentIncidents.map((incident) => incident.id));
+      const recentAction =
+        actions
+          .filter((entry) => {
+            if (entry.target_type === "agent" && entry.target_id === agent.id) {
+              return true;
+            }
+            if (entry.target_type === "task" && taskIds.has(entry.target_id)) {
+              return true;
+            }
+            return entry.target_type === "incident" && incidentIds.has(entry.target_id);
+          })
+          .sort((a, b) => b.timestamp.localeCompare(a.timestamp))[0] ?? null;
+      const recentLog =
+        logs
+          .filter((entry) => normalizeAgentRef(entry.agent, agents) === agent.id)
+          .sort((a, b) => b.timestamp.localeCompare(a.timestamp))[0] ?? null;
+      const recentTask = agentTasks[0] ?? null;
+      const recentIncident = agentIncidents[0] ?? null;
+      const officeStatus = deriveOfficeStatus({
+        agent,
+        recentTask,
+        recentIncident,
+        recentAction,
+        recentLog,
+      });
+
+      return {
+        agent,
+        officeStatus,
+        zoneId: deriveOfficeZone(agent.id, officeStatus),
+        pingControlMode: getActionCapability("ping_agent", { targetId: agent.id })?.controlMode ?? "overlay",
+        taskCount: agentTasks.length,
+        activeIncidentCount: agentIncidents.filter(isActiveIncident).length,
+        recentTask: summarizeOfficeTask(recentTask),
+        recentIncident: summarizeOfficeIncident(recentIncident),
+        recentAction: summarizeOfficeAction(recentAction),
+        derivedSignals: {
+          activeTask: recentTask?.status === "in_progress",
+          waitingTask: recentTask?.status === "waiting_approval" || recentTask?.status === "blocked",
+          failedTask: recentTask?.status === "failed",
+          activeIncident: Boolean(recentIncident && isActiveIncident(recentIncident)),
+          degradedAgent: agent.status === "degraded",
+          pausedAgent: agent.status === "paused",
+          offlineAgent: agent.status === "offline",
+          recentActivity:
+            nowMs() - new Date(agent.last_active).getTime() <= 20 * 60_000 ||
+            (recentAction ? nowMs() - new Date(recentAction.timestamp).getTime() <= 20 * 60_000 : false),
+        },
+      } satisfies AgentOfficeState;
+    })
+    .sort(sortOfficeAgents);
+
+  const zones: OfficeZone[] = ([
+    "control-desk",
+    "build-desk",
+    "review-desk",
+    "sprint-desk",
+    "incident-recovery",
+    "idle-offline",
+  ] as OfficeZoneId[]).map((zoneId) => ({
+    id: zoneId,
+    agentIds: officeAgents.filter((agent) => agent.zoneId === zoneId).map((agent) => agent.agent.id),
+  }));
+
+  const summary = officeAgents.reduce(
+    (accumulator, agent) => {
+      accumulator.totalAgents += 1;
+      accumulator[agent.officeStatus] += 1;
+      accumulator.activeIncidents += agent.activeIncidentCount;
+      return accumulator;
+    },
+    {
+      totalAgents: 0,
+      working: 0,
+      waiting: 0,
+      warning: 0,
+      recovery: 0,
+      idle: 0,
+      offline: 0,
+      activeIncidents: 0,
+    } satisfies OfficeSnapshot["summary"],
+  );
+
+  return {
+    data: {
+      generatedAt: timestamp(),
+      coreAgentIds: [...CORE_AGENT_IDS],
+      disclaimer: "derived-from-recent-activity",
+      zones,
+      agents: officeAgents,
+      summary,
+    },
+    meta: makeTruthMeta({
+      label: "Office state",
+      sourceType: "composite",
+      path: `${OPENCLAW_CONFIG_PATH} + ${path.join(OPENCLAW_DIR, "agents/*/sessions/sessions.json")} + ${OPENCLAW_LOGS_DIR} + ${DB_PATH}::task + ${DB_PATH}::incident + ${DB_PATH}::audit_log`,
+      authoritative: false,
+      fallback: agentsSnapshot.meta.fallback && officeAgents.length === 0,
+      updateCadence: "On request",
+      updatedAt: latestTimestamp([
+        agentsSnapshot.meta.updatedAt,
+        tasksSnapshot.meta.updatedAt,
+        incidentsSnapshot.meta.updatedAt,
+        actionsSnapshot.meta.updatedAt,
+        logsSnapshot.meta.updatedAt,
+      ]),
+      confidence: officeAgents.length > 0 ? "derived" : "overlay",
+      status: officeAgents.length > 0 ? "integrated" : "fallback",
+      note: "Office state is derived from current agent inventory, recent session/log activity, tasks, incidents, and action history snapshots. Recovery status additionally depends on recent recovery-oriented actions against warning conditions.",
+    }),
+  };
+}
+
+export async function getOfficeSnapshot(): Promise<ModuleSnapshot<OfficeSnapshot>> {
+  const { value, diagnostics } = await getCachedValueWithDiagnostics(CACHE_PREFIX.office, CACHE_WINDOWS.office, computeOfficeSnapshot);
+  return withSnapshotDiagnostics(value, diagnostics, STALE_THRESHOLDS.office);
+}
+
+export async function getAgentPresence() {
+  return (await getOfficeSnapshot()).data.agents;
+}
+
+export async function getAgentOfficeState(agentId: string) {
+  return (await getAgentPresence()).find((agent) => agent.agent.id === agentId) ?? null;
+}
+
+export async function getOfficeZones() {
+  return (await getOfficeSnapshot()).data.zones;
+}
+
+export async function refreshOfficeSnapshot() {
+  invalidateCachedKeys([
+    CACHE_PREFIX.office,
+    CACHE_PREFIX.agents,
+    CACHE_PREFIX.tasks,
+    CACHE_PREFIX.incidents,
+    CACHE_PREFIX.logs,
+    CACHE_PREFIX.actionHistory,
+    CACHE_PREFIX.recoveryHistory,
+    CACHE_PREFIX.incidentWorkflow,
+    CACHE_PREFIX.system,
+  ]);
+  return getOfficeSnapshot();
+}
+
 async function persistIncidentMutation(
   id: string,
   options: {
@@ -4515,6 +6512,8 @@ async function persistIncidentMutation(
     detail: string;
     eventType: IncidentTimelineEventType;
     apply: (incident: Incident, now: string) => Incident;
+    uiSource?: string;
+    idempotencyKey?: string;
   },
 ) {
   return runAuditedAction(
@@ -4525,6 +6524,8 @@ async function persistIncidentMutation(
       risk: "low",
       controlMode: "overlay",
       sourcePath: `${DB_PATH}::incident`,
+      uiSource: options.uiSource,
+      idempotencyKey: options.idempotencyKey,
     },
     async () => {
       const current = ensureIncidentRecord(id);
@@ -4562,13 +6563,15 @@ async function persistIncidentMutation(
   );
 }
 
-export async function acknowledgeIncident(id: string, actor = "operator") {
+export async function acknowledgeIncident(id: string, actor = "operator", uiSource?: string) {
   return persistIncidentMutation(id, {
     action: "acknowledge_incident",
     actor,
     title: "Incident acknowledged",
     detail: `Incident ${id} acknowledged by ${actor}.`,
     eventType: "acknowledged",
+    uiSource,
+    idempotencyKey: `acknowledge_incident:${id}`,
     apply: (incident, now) => ({
       ...incident,
       status: incident.status === "resolved" ? "resolved" : incident.status === "mitigated" ? "mitigated" : "acknowledged",
@@ -4579,7 +6582,7 @@ export async function acknowledgeIncident(id: string, actor = "operator") {
   });
 }
 
-export async function updateIncidentOwner(id: string, owner: string, actor = "operator") {
+export async function updateIncidentOwner(id: string, owner: string, actor = "operator", uiSource?: string) {
   const normalizedOwner = owner.trim();
   if (!normalizedOwner) {
     throw new Error("Owner is required.");
@@ -4590,6 +6593,7 @@ export async function updateIncidentOwner(id: string, owner: string, actor = "op
     title: "Incident owner updated",
     detail: `Incident ${id} owner set to ${normalizedOwner}.`,
     eventType: "owner_changed",
+    uiSource,
     apply: (incident, now) => ({
       ...incident,
       owner: normalizedOwner,
@@ -4600,7 +6604,7 @@ export async function updateIncidentOwner(id: string, owner: string, actor = "op
 
 export async function addIncidentNote(
   id: string,
-  input: { note: string; noteType?: IncidentNoteType; actor?: string },
+  input: { note: string; noteType?: IncidentNoteType; actor?: string; uiSource?: string },
 ) {
   const body = input.note.trim();
   if (!body) {
@@ -4615,6 +6619,7 @@ export async function addIncidentNote(
       risk: "low",
       controlMode: "overlay",
       sourcePath: `${DB_PATH}::incident_workflow_event`,
+      uiSource: input.uiSource,
     },
     async () => {
       const incident = ensureIncidentRecord(id);
@@ -4653,7 +6658,7 @@ export async function addIncidentNote(
   );
 }
 
-export async function updateIncidentStatus(id: string, status: Incident["status"], actor = "operator") {
+export async function updateIncidentStatus(id: string, status: Incident["status"], actor = "operator", uiSource?: string) {
   const nextStatus = normalizeIncidentStatus(status);
   return persistIncidentMutation(id, {
     action: "set_incident_status",
@@ -4661,6 +6666,7 @@ export async function updateIncidentStatus(id: string, status: Incident["status"
     title: "Incident status updated",
     detail: `Incident ${id} moved to ${nextStatus}.`,
     eventType: "status_changed",
+    uiSource,
     apply: (incident, now) => ({
       ...incident,
       status: nextStatus,
@@ -4672,12 +6678,11 @@ export async function updateIncidentStatus(id: string, status: Incident["status"
   });
 }
 
-export async function resolveIncident(id: string) {
-  return updateIncidentStatus(id, "resolved");
+export async function resolveIncident(id: string, uiSource?: string) {
+  return updateIncidentStatus(id, "resolved", "operator", uiSource);
 }
 
-export async function getRecoveryActions(incidentId: string): Promise<RecoveryAction[]> {
-  const incident = await getIncidentById(incidentId);
+function buildRecoveryActionsForIncident(incident: Incident | null): RecoveryAction[] {
   if (!incident) {
     return [];
   }
@@ -4773,6 +6778,14 @@ export async function getRecoveryActions(incidentId: string): Promise<RecoveryAc
   return actions;
 }
 
+export function getRecoveryActionsForIncident(incident: Incident): RecoveryAction[] {
+  return buildRecoveryActionsForIncident(incident);
+}
+
+export async function getRecoveryActions(incidentId: string): Promise<RecoveryAction[]> {
+  return buildRecoveryActionsForIncident(await getIncidentById(incidentId));
+}
+
 function normalizeAuditLog(entry: AuditLog): AuditLog {
   const status =
     entry.status ??
@@ -4860,6 +6873,47 @@ export async function getActionHistory(filters: ActionHistoryFilters = {}) {
   return (await getActionHistorySnapshot(filters)).data;
 }
 
+// ---------------------------------------------------------------------------
+// Audit timeline — AuditLog → AuditEvent mapping
+// ---------------------------------------------------------------------------
+
+function deriveAuditEventType(entry: AuditLog): AuditEventType {
+  const a = entry.action;
+  if (a === "approve_request") return "approval_approved";
+  if (a === "reject_request") return "approval_rejected";
+  if (a === "create_task") return "task_created";
+  if (a === "start_task") return "task_started";
+  if (a === "complete_task") return "task_completed";
+  if (a === "cancel_task") return "task_cancelled";
+  if (a === "retry_task") return "task_retry";
+  if (entry.status === "failed" && entry.target_type === "task") return "task_failed";
+  if (a.includes("incident") && entry.status === "completed") return "incident_resolved";
+  if (a.includes("incident")) return "incident_created";
+  return "system_action";
+}
+
+function auditLogToEvent(entry: AuditLog): AuditEvent {
+  return {
+    id: entry.id,
+    timestamp: entry.timestamp,
+    type: deriveAuditEventType(entry),
+    agent_id: entry.actor || null,
+    task_id: entry.target_type === "task" ? entry.target_id : null,
+    approval_id: entry.target_type === "approval" ? entry.target_id : null,
+    incident_id: entry.target_type === "incident" ? entry.target_id : null,
+    action: entry.action,
+    result: entry.result ?? null,
+    risk_level: null,
+    reason: entry.blocking_reason ?? null,
+    metadata: entry.details ? { details: entry.details, control_mode: entry.control_mode, source_path: entry.source_path } : null,
+  };
+}
+
+export async function getAuditSnapshot(): Promise<AuditEvent[]> {
+  const history = await getActionHistory();
+  return history.map(auditLogToEvent).reverse(); // ascending timestamp
+}
+
 async function computeRecoveryHistorySnapshot(): Promise<ModuleSnapshot<RecoveryHistoryEntry[]>> {
   const data = queryMany<RecoveryHistoryEntry>("SELECT * FROM recovery_history ORDER BY timestamp DESC LIMIT 200");
   return {
@@ -4941,12 +6995,7 @@ async function computePhaseReport(): Promise<PhaseReport> {
       totalRunbooks: runbooks.length,
       recent: recoveryHistory.slice(0, 12),
     },
-    limitations: [
-      "Non-main agent ping remains overlay-only.",
-      "Task rerun and kill still operate through dashboard overlay controls.",
-      "Approval decisions remain dashboard-managed even though native approval policy inspection is available.",
-      "System status is still a composed view over native and overlay sources.",
-    ],
+    limitations: [...KNOWN_LIMITATIONS],
   };
 }
 
@@ -5035,7 +7084,7 @@ function formatTimestampForLocale(value: string | null | undefined, locale: Loca
   return new Date(value).toLocaleString(locale === "zh-Hant" ? "zh-Hant" : "en");
 }
 
-function summarizeSnapshot(meta: TruthMeta, diagnostics: SnapshotDiagnostics | undefined, locale: Locale) {
+function summarizeSnapshot(meta: TruthMeta, diagnostics: SnapshotDiagnostics | undefined, locale: Locale): SnapshotFreshnessSummary {
   return {
     state: diagnostics?.snapshotState ?? (meta.fallback ? "fallback" : "live"),
     lastUpdated: meta.updatedAt,
@@ -5095,6 +7144,320 @@ function markdownList(items: string[]) {
   return items.length > 0 ? items.map((item) => `- ${item}`) : ["- None"];
 }
 
+function packageKeyPart(value: string | null | undefined) {
+  return value && value.trim().length > 0 ? value.trim() : "all";
+}
+
+function buildIncidentControlNotes(
+  incident: Incident,
+  recoveryActions: RecoveryAction[],
+): IncidentControlNote[] {
+  return recoveryActions.map((action) => {
+    const capability = getActionCapability(action.id === "ping_agent" ? "ping_agent" : action.id, {
+      targetId:
+        action.id === "ping_agent"
+          ? incident.related_agent ?? undefined
+          : action.id === "rerun_task" || action.id === "kill_task"
+            ? incident.related_task ?? undefined
+            : undefined,
+    });
+    return {
+      action: action.id,
+      controlMode: action.controlMode,
+      sourcePath: action.sourcePath,
+      blockingReason: action.blockingReason ?? capability?.blockingReason ?? null,
+      explanation: capability?.explanation ?? null,
+      limitation: capability?.limitation ?? null,
+      verifiedAt: capability?.verifiedAt ?? null,
+      safeToExposeInDashboard: capability?.safeToExposeInDashboard ?? false,
+    } satisfies IncidentControlNote;
+  });
+}
+
+function buildIncidentRecommendedSteps(
+  incident: Incident,
+  recoveryActions: RecoveryAction[],
+): IncidentRecommendedStep[] {
+  return recoveryActions
+    .slice(0, 4)
+    .map((action) => ({
+      id: action.id,
+      label: action.label,
+      reason: action.blockingReason ?? action.description,
+      controlMode: action.controlMode,
+      href:
+        action.href ??
+        (action.id === "open_logs"
+          ? `/logs?query=${encodeURIComponent(incident.related_task ?? incident.id)}`
+          : action.id === "ping_agent" && incident.related_agent
+            ? `/agents?focus=${encodeURIComponent(incident.related_agent)}`
+            : action.id === "rerun_task" || action.id === "kill_task"
+              ? incident.related_task
+                ? `/tasks?focus=${encodeURIComponent(incident.related_task)}`
+                : null
+              : "/recovery"),
+    }))
+    .filter((step) => Boolean(step.href || step.label));
+}
+
+function buildIncidentUnresolvedQuestions(
+  incident: Incident,
+  workflow: IncidentWorkflowEntry,
+  controlNotes: IncidentControlNote[],
+  t: ReturnType<typeof createTranslator>,
+): string[] {
+  const questions: string[] = [];
+  if (!incident.owner) {
+    questions.push(t("incident.unresolved.noOwner"));
+  }
+  if (!incident.acknowledged_at && incident.status !== "resolved") {
+    questions.push(t("incident.unresolved.notAcknowledged"));
+  }
+  if (!incident.related_task) {
+    questions.push(t("incident.unresolved.noTaskLink"));
+  }
+  if (!incident.related_agent) {
+    questions.push(t("incident.unresolved.noAgentLink"));
+  }
+  if (workflow.relevantLogs.length === 0) {
+    questions.push(t("incident.unresolved.noLinkedLogs"));
+  }
+  if (controlNotes.some((note) => note.controlMode === "overlay")) {
+    questions.push(t("incident.unresolved.overlayControls"));
+  }
+  return questions.slice(0, 6);
+}
+
+async function computeIncidentPackageBundle(options: {
+  incidentId?: string;
+  locale?: string | Locale;
+  scope?: "single" | "active";
+}): Promise<IncidentPackageBundle> {
+  const { locale, t } = buildReportHelpers(options.locale);
+  const scope = options.incidentId ? "single" : options.scope === "active" ? "active" : "active";
+  const [incidentsSnapshot, workflowSnapshot, logsSnapshot, recoveryHistorySnapshot, sourceTruthSnapshot, actionsSnapshot] = await Promise.all([
+    getIncidentsSnapshot(),
+    getIncidentWorkflowSnapshot(),
+    getLogsSnapshot(),
+    getRecoveryHistorySnapshot(),
+    getSourceTruthRegistrySnapshot(),
+    getActionHistorySnapshot(),
+  ]);
+  const selectedIncidents = (options.incidentId
+    ? incidentsSnapshot.data.filter((incident) => incident.id === options.incidentId)
+    : incidentsSnapshot.data.filter((incident) => scope === "active" ? incident.status !== "resolved" : true)
+  ).slice(0, scope === "active" ? 12 : 1);
+
+  const incidents = await Promise.all(
+    selectedIncidents.map(async (incident) => {
+      const workflow = workflowSnapshot.data[incident.id] ?? {
+        notes: [],
+        timeline: [],
+        linkedActions: [],
+        recoveryAttempts: [],
+        relevantLogs: [],
+      };
+      const recoveryActions = await getRecoveryActions(incident.id);
+      const controlModeNotes = buildIncidentControlNotes(incident, recoveryActions);
+      const recommendedNextSteps = buildIncidentRecommendedSteps(incident, recoveryActions);
+      const unresolvedQuestions = buildIncidentUnresolvedQuestions(incident, workflow, controlModeNotes, t);
+
+      return {
+        id: incident.id,
+        title: incident.title,
+        severity: incident.severity,
+        status: incident.status,
+        owner: incident.owner,
+        acknowledged: Boolean(incident.acknowledged_at),
+        acknowledgedAt: incident.acknowledged_at,
+        acknowledgedBy: incident.acknowledged_by,
+        relatedTask: incident.related_task,
+        relatedAgent: incident.related_agent,
+        notes: workflow.notes.slice(0, 12),
+        timeline: workflow.timeline.slice(0, 24),
+        recentLogs: workflow.relevantLogs.slice(0, 10),
+        linkedActions: workflow.linkedActions.slice(0, 10),
+        linkedRecoveryAttempts: workflow.recoveryAttempts.slice(0, 10),
+        sourceTruthSummary: sourceTruthSnapshot.data
+          .filter((entry) => ["system", "incidents", "logs", "recovery", "actions", "scheduler", "approvals"].includes(entry.module))
+          .map((entry) => ({
+            module: entry.module,
+            sourceType: entry.meta.sourceType,
+            confidence: entry.meta.confidence,
+            fallback: entry.meta.fallback,
+            updatedAt: entry.meta.updatedAt,
+          })),
+        freshnessSummary: {
+          incidents: summarizeSnapshot(incidentsSnapshot.meta, incidentsSnapshot.diagnostics, locale),
+          workflow: summarizeSnapshot(workflowSnapshot.meta, workflowSnapshot.diagnostics, locale),
+          logs: summarizeSnapshot(logsSnapshot.meta, logsSnapshot.diagnostics, locale),
+          recovery: summarizeSnapshot(recoveryHistorySnapshot.meta, recoveryHistorySnapshot.diagnostics, locale),
+          actions: summarizeSnapshot(actionsSnapshot.meta, actionsSnapshot.diagnostics, locale),
+        },
+        controlModeNotes,
+        recommendedNextSteps,
+        unresolvedQuestions,
+        controlSummary: controlModeNotes.map((note) =>
+          `${note.action.replaceAll("_", " ")} | ${labelControlModeValue(note.controlMode, t)} | ${note.safeToExposeInDashboard ? t("label.safeToExpose") : t("label.blocked")} | ${note.limitation ?? note.explanation ?? note.blockingReason ?? "-"}`,
+        ),
+      } satisfies IncidentPackage;
+    }),
+  );
+
+  return {
+    generatedAt: timestamp(),
+    locale,
+    scope: options.incidentId ? "single" : scope,
+    incidentIds: incidents.map((incident) => incident.id),
+    freshness: {
+      incidents: summarizeSnapshot(incidentsSnapshot.meta, incidentsSnapshot.diagnostics, locale),
+      workflow: summarizeSnapshot(workflowSnapshot.meta, workflowSnapshot.diagnostics, locale),
+      logs: summarizeSnapshot(logsSnapshot.meta, logsSnapshot.diagnostics, locale),
+      recovery: summarizeSnapshot(recoveryHistorySnapshot.meta, recoveryHistorySnapshot.diagnostics, locale),
+      actions: summarizeSnapshot(actionsSnapshot.meta, actionsSnapshot.diagnostics, locale),
+    },
+    incidents,
+  };
+}
+
+async function getIncidentPackageBundleCached(options: {
+  incidentId?: string;
+  locale?: string | Locale;
+  scope?: "single" | "active";
+}) {
+  const locale = normalizeLocale(options.locale ?? "en");
+  const scope = options.incidentId ? "single" : options.scope === "active" ? "active" : "active";
+  const key = `${CACHE_PREFIX.incidentPackage}:${locale}:${scope}:${packageKeyPart(options.incidentId)}`;
+  return getCachedValue(key, CACHE_WINDOWS.incidentPackage, async () =>
+    computeIncidentPackageBundle({ ...options, locale, scope }),
+  );
+}
+
+function renderIncidentPackageMarkdown(bundle: IncidentPackageBundle) {
+  const { t, yesNo, timestamp: ts } = buildReportHelpers(bundle.locale);
+  const title = bundle.scope === "active" ? t("ops.activeIncidentPackage") : t("ops.incidentPackage");
+  const lines = [
+    `# ${title}`,
+    "",
+    `${t("label.created")}: ${ts(bundle.generatedAt)}`,
+    `${t("label.summary")}: ${bundle.incidents.length}`,
+    "",
+    `## ${t("label.freshness")}`,
+    "",
+    ...markdownList(
+      Object.entries(bundle.freshness).map(
+        ([key, snapshot]) => `${key} | ${labelFreshnessState(snapshot, t)} | ${snapshot.ageLabel ?? t("truth.updatedUnknown")} | ${yesNo(snapshot.stale)}`,
+      ),
+    ),
+    "",
+  ];
+
+  bundle.incidents.forEach((incident) => {
+    lines.push(`## ${incident.title}`);
+    lines.push("");
+    lines.push(`- ${t("label.requestId")}: ${incident.id}`);
+    lines.push(`- ${t("label.severity")}: ${labelRiskValue(incident.severity, t)}`);
+    lines.push(`- ${t("label.status")}: ${labelIncidentStatus(incident.status, t)}`);
+    lines.push(`- ${t("label.owner")}: ${incident.owner ?? "-"}`);
+    lines.push(`- ${t("label.acknowledged")}: ${yesNo(incident.acknowledged)}`);
+    lines.push(`- ${t("label.agent")}: ${incident.relatedAgent ?? "-"}`);
+    lines.push(`- ${t("label.taskRef")}: ${incident.relatedTask ?? "-"}`);
+    lines.push("");
+    lines.push(`### ${t("label.handoffSummary")}`);
+    lines.push("");
+    lines.push(
+      ...markdownList([
+        `${t("label.handoffShort")}: ${incident.title} | ${labelIncidentStatus(incident.status, t)} | ${incident.owner ?? t("common.unassigned")}`,
+        `${t("label.nextSteps")}: ${incident.recommendedNextSteps.length}`,
+        `${t("label.unresolvedQuestions")}: ${incident.unresolvedQuestions.length}`,
+      ]),
+    );
+    lines.push("");
+    lines.push(`### ${t("label.incidentPackage")}`);
+    lines.push("");
+    lines.push(...markdownList(incident.notes.map((note) => `${ts(note.created_at)} | ${t(`enum.incidentNoteType.${note.note_type}`)} | ${note.author} | ${note.body}`)));
+    lines.push("");
+    lines.push(`### ${t("label.timeline")}`);
+    lines.push("");
+    lines.push(...markdownList(incident.timeline.map((entry) => `${ts(entry.timestamp)} | ${entry.event_type} | ${entry.title} | ${entry.detail}`)));
+    lines.push("");
+    lines.push(`### ${t("nav.logs")}`);
+    lines.push("");
+    lines.push(...markdownList(incident.recentLogs.map((entry) => `${ts(entry.timestamp)} | ${entry.severity} | ${entry.source} | ${entry.message}`)));
+    lines.push("");
+    lines.push(`### ${t("label.recentActions")}`);
+    lines.push("");
+    lines.push(...markdownList(incident.linkedActions.map((entry) => `${ts(entry.timestamp)} | ${entry.action} | ${labelControlModeValue(entry.control_mode, t)} | ${entry.result}`)));
+    lines.push("");
+    lines.push(`### ${t("label.recoveryHistory")}`);
+    lines.push("");
+    lines.push(
+      ...markdownList(
+        incident.linkedRecoveryAttempts.map((entry) => `${ts(entry.timestamp)} | ${entry.action_id} | ${labelControlModeValue(entry.control_mode, t)} | ${entry.result}`),
+      ),
+    );
+    lines.push("");
+    lines.push(`### ${t("label.controlCapability")}`);
+    lines.push("");
+    lines.push(...markdownList(incident.controlSummary));
+    lines.push("");
+    lines.push(`### ${t("label.nextSteps")}`);
+    lines.push("");
+    lines.push(...markdownList(incident.recommendedNextSteps.map((step) => `${step.label} | ${labelControlModeValue(step.controlMode, t)} | ${step.reason}`)));
+    lines.push("");
+    lines.push(`### ${t("label.unresolvedQuestions")}`);
+    lines.push("");
+    lines.push(...markdownList(incident.unresolvedQuestions));
+    lines.push("");
+    lines.push(`### ${t("label.sourceTruth")}`);
+    lines.push("");
+    lines.push(
+      ...markdownList(
+        incident.sourceTruthSummary.map(
+          (entry) =>
+            `${labelModuleValue(entry.module, t)} | ${labelSourceTypeValue(entry.sourceType, t)} | ${entry.confidence} | ${entry.fallback ? t("ops.state.fallback") : t("ops.state.live")} | ${ts(entry.updatedAt)}`,
+        ),
+      ),
+    );
+    lines.push("");
+  });
+
+  return lines.join("\n");
+}
+
+function renderIncidentHandoffMarkdown(bundle: IncidentPackageBundle, variant: "short" | "full") {
+  const incident = bundle.incidents[0];
+  if (!incident) {
+    return "";
+  }
+  const { t, timestamp: ts } = buildReportHelpers(bundle.locale);
+  const header = `### ${t("label.handoffSummary")} · ${incident.title}`;
+  const shortLines = [
+    header,
+    `${t("label.severity")}: ${labelRiskValue(incident.severity, t)}`,
+    `${t("label.status")}: ${labelIncidentStatus(incident.status, t)}`,
+    `${t("label.owner")}: ${incident.owner ?? t("common.unassigned")}`,
+    `${t("label.taskRef")}: ${incident.relatedTask ?? "-"}`,
+    `${t("label.agent")}: ${incident.relatedAgent ?? "-"}`,
+    `${t("label.nextSteps")}: ${incident.recommendedNextSteps.slice(0, 3).map((step) => step.label).join(" / ") || "-"}`,
+    `${t("label.unresolvedQuestions")}: ${incident.unresolvedQuestions.slice(0, 2).join(" / ") || "-"}`,
+  ];
+
+  if (variant === "short") {
+    return shortLines.join("\n");
+  }
+
+  return [
+    ...shortLines,
+    "",
+    `${t("label.timeline")}:`,
+    ...incident.timeline.slice(0, 5).map((entry) => `- ${ts(entry.timestamp)} | ${entry.title} | ${entry.detail}`),
+    "",
+    `${t("label.controlCapability")}:`,
+    ...incident.controlSummary.slice(0, 4).map((entry) => `- ${entry}`),
+  ].join("\n");
+}
+
 async function collectOperationalWarnings(locale: Locale) {
   const t = createTranslator(locale);
   const [system, sourceTruth, runbooks, actions, logs, scheduler] = await Promise.all([
@@ -5114,6 +7477,382 @@ async function collectOperationalWarnings(locale: Locale) {
     logs.diagnostics?.warning.stale ? t("warning.logsStale") : null,
     scheduler.diagnostics?.warning.stale ? t("warning.schedulerStale") : null,
   ].filter((item): item is string => Boolean(item));
+}
+
+function renderSupportBundleMarkdown(report: SupportBundleReport) {
+  const { t, yesNo, timestamp: ts } = buildReportHelpers(report.locale);
+  const lines = [
+    `# ${t("ops.supportBundle")}`,
+    "",
+    `${t("label.created")}: ${ts(report.generatedAt)}`,
+    `${t("label.currentVersion")}: ${report.baseline.currentVersion}`,
+    `${t("label.betaBaseline")}: ${report.baseline.baselineMarker}`,
+    `${t("label.lastVerifiedBuild")}: ${report.baseline.lastVerifiedBuild}`,
+    "",
+    `## ${t("ops.supportSummary")}`,
+    "",
+    ...markdownList(report.supportSummary),
+    "",
+    `## ${t("label.betaBaseline")}`,
+    "",
+    `- ${t("label.currentVersion")}: ${report.baseline.currentVersion}`,
+    `- ${t("label.phase")}: ${report.baseline.phase}`,
+    `- ${t("label.beta")}: ${t("label.locked")}`,
+    `- ${t("label.releaseMarker")}: ${report.baseline.releaseMarker}`,
+    `- ${t("label.latestHandoff")}: ${report.baseline.latestHandoff}`,
+    "",
+    `### ${t("label.releaseChecklist")}`,
+    "",
+    ...markdownList(
+      report.baseline.readinessChecklist.map((item) => `${item.label} | ${yesNo(item.verified)} | ${item.note ?? "-"}`),
+    ),
+    "",
+    `### ${t("label.stable")}`,
+    "",
+    ...markdownList(report.baseline.stableForDailyUse),
+    "",
+    `### ${t("label.beta")}`,
+    "",
+    ...markdownList(report.baseline.intentionallyBeta),
+    "",
+    `### ${t("enum.controlMode.overlay")}`,
+    "",
+    ...markdownList(report.baseline.overlayOnly),
+    "",
+    "## Git",
+    "",
+    `- ${t("label.available")}: ${yesNo(report.git.available)}`,
+    `- ${t("label.versioning")}: ${report.git.describe ?? "-"}`,
+    `- HEAD: ${report.git.head ?? "-"}`,
+    `- Branch: ${report.git.branch ?? "-"}`,
+    `- Dirty: ${report.git.dirty == null ? "-" : yesNo(report.git.dirty)}`,
+    `- Tags: ${report.git.tags.join(", ") || "-"}`,
+    "",
+    `## ${t("label.environment")}`,
+    "",
+    `- Host: ${report.environment.hostname}`,
+    `- Platform: ${report.environment.platform}`,
+    `- Arch: ${report.environment.arch}`,
+    `- Node: ${report.environment.nodeVersion}`,
+    `- Repo: ${report.environment.repoRoot}`,
+    `- DB: ${report.environment.databasePath}`,
+    `- OpenClaw: ${report.environment.openclawDir}`,
+    "",
+    `### ${t("label.paths")}`,
+    "",
+    ...markdownList(report.environment.paths.map((entry) => `${entry.label} | ${entry.kind} | ${yesNo(entry.exists)} | ${entry.path}`)),
+    "",
+    `## ${t("nav.system")}`,
+    "",
+    `- ${t("label.gateway")}: ${yesNo(report.systemHealth.gatewayOnline)}`,
+    `- ${t("label.connectedAgents")}: ${report.systemHealth.connectedAgents}`,
+    `- ${t("label.taskQueue")}: ${report.systemHealth.activeTasks} active / ${report.systemHealth.queuedTasks} queued`,
+    `- ${t("label.pendingApprovals")}: ${report.systemHealth.pendingApprovals}`,
+    `- ${t("label.activeIncidents")}: ${report.systemHealth.activeIncidents}`,
+    `- ${t("label.recentErrors")}: ${report.systemHealth.errors24h}`,
+    `- ${t("label.safeMode")}: ${yesNo(report.systemHealth.safeMode)}`,
+    `- ${t("label.readOnly")}: ${yesNo(report.systemHealth.readOnly)}`,
+    `- ${t("actions.pauseSystem")}: ${yesNo(report.systemHealth.systemPaused)}`,
+    `- ${t("label.lastUpdated")}: ${ts(report.systemHealth.lastHeartbeat)}`,
+    "",
+    `## ${t("label.freshness")}`,
+    "",
+    ...markdownList(
+      Object.entries(report.freshnessSummary).map(
+        ([key, snapshot]) => `${key} | ${labelFreshnessState(snapshot, t)} | ${snapshot.ageLabel ?? t("truth.updatedUnknown")} | ${yesNo(snapshot.stale)}`,
+      ),
+    ),
+    "",
+    `## ${t("label.sourceTruth")}`,
+    "",
+    ...markdownList(
+      report.sourceTruthSummary.map(
+        (entry) =>
+          `${labelModuleValue(entry.module, t)} | ${labelSourceTypeValue(entry.sourceType, t)} | ${entry.confidence} | ${entry.fallback ? t("ops.state.fallback") : t("ops.state.live")} | ${ts(entry.updatedAt)}`,
+      ),
+    ),
+    "",
+    `## ${t("label.controlCapability")}`,
+    "",
+    `- ${t("enum.controlMode.native")}: ${report.controlSummary.native}`,
+    `- ${t("enum.controlMode.semi-native")}: ${report.controlSummary.semiNative}`,
+    `- ${t("enum.controlMode.overlay")}: ${report.controlSummary.overlay}`,
+    `- ${t("label.blocked")}: ${report.controlSummary.blockedOrUnsupported}`,
+    "",
+    `### ${t("enum.controlMode.overlay")}`,
+    "",
+    ...markdownList(report.controlSummary.overlayOnly),
+    "",
+    `## ${t("nav.incidents")}`,
+    "",
+    ...markdownList(
+      report.activeIncidents.map(
+        (incident) =>
+          `${incident.title} | ${labelRiskValue(incident.severity, t)} | ${labelIncidentStatus(incident.status, t)} | ${incident.owner ?? t("common.unassigned")} | ${ts(incident.updatedAt)}`,
+      ),
+    ),
+    "",
+    `## ${t("label.recentActions")}`,
+    "",
+    ...markdownList(
+      report.recentActions.map(
+        (entry) =>
+          `${ts(entry.timestamp)} | ${entry.action} | ${labelControlModeValue(entry.controlMode, t)} | ${labelActionStatusValue(entry.status, t)} | ${entry.target}`,
+      ),
+    ),
+    "",
+    `## ${t("label.recoveryHistory")}`,
+    "",
+    ...markdownList(
+      report.recentRecoveryAttempts.map(
+        (entry) =>
+          `${ts(entry.timestamp)} | ${entry.actionId} | ${labelControlModeValue(entry.controlMode, t)} | ${labelActionStatusValue(entry.status, t)} | ${entry.target}`,
+      ),
+    ),
+    "",
+    `## ${t("ops.cacheDiagnostics")}`,
+    "",
+    ...markdownList(
+      report.cacheSummary.map(
+        (entry) =>
+          `${entry.label} | ${entry.snapshotState ?? "-"} | ${entry.cacheState ?? "-"} | ${yesNo(entry.stale)} | ${entry.sourcePath}`,
+      ),
+    ),
+    "",
+    `## ${t("section.endpointProbes")}`,
+    "",
+    ...markdownList(
+      report.endpointSummary.map(
+        (entry) => `${entry.id} | ${yesNo(entry.integrated)} | ${yesNo(entry.authRequired)} | ${yesNo(entry.usable)} | ${entry.url} | ${entry.summary}`,
+      ),
+    ),
+    "",
+    `## ${t("label.pathsAndRoutes")}`,
+    "",
+    ...markdownList(report.relevantPathsAndRoutes),
+    "",
+    `## ${t("label.knownLimitations")}`,
+    "",
+    ...markdownList(report.knownLimitations),
+    "",
+    `## ${t("label.diagnostics")}`,
+    "",
+    `### ${t("label.optimization")}`,
+    "",
+    ...markdownList(report.diagnostics.optimizedScopes),
+    "",
+    `### ${t("label.performance")}`,
+    "",
+    ...markdownList(report.diagnostics.remainingExpensiveScopes),
+    "",
+  ];
+
+  if (report.diagnostics.cacheHints.length > 0) {
+    lines.push(`### ${t("ops.cacheDiagnostics")}`);
+    lines.push("");
+    lines.push(
+      ...markdownList(
+        report.diagnostics.cacheHints.map(
+          (entry) => `${entry.key} | ${entry.deliveryState ?? "-"} | ${yesNo(entry.backgroundRefresh)}`,
+        ),
+      ),
+    );
+    lines.push("");
+  }
+
+  return lines.join("\n");
+}
+
+export async function getBaselineMetadataSummary(): Promise<BaselineMetadata> {
+  return getBaselineMetadata();
+}
+
+export async function exportSupportBundle(format: "json" | "md" = "md", localeInput?: string | Locale) {
+  const { locale, t } = buildReportHelpers(localeInput);
+  const baseline = getBaselineMetadata();
+  const [
+    systemSnapshot,
+    incidentsSnapshot,
+    actionsSnapshot,
+    recoveryHistorySnapshot,
+    sourceTruthSnapshot,
+    capabilityBundleSnapshot,
+    cacheDiagnostics,
+    endpointProbesSnapshot,
+    officeSnapshot,
+    performanceDiagnostics,
+  ] = await Promise.all([
+    getSystemSnapshot(),
+    getIncidentsSnapshot(),
+    getActionHistorySnapshot(),
+    getRecoveryHistorySnapshot(),
+    getSourceTruthRegistrySnapshot(),
+    getControlCapabilityBundleSnapshot(),
+    getCacheDiagnostics(),
+    getEndpointProbesSnapshot(),
+    getOfficeSnapshot(),
+    getPerformanceDiagnostics(),
+  ]);
+
+  const git = getGitBaselineInfo();
+  const system = systemSnapshot.data;
+  const supportSummary = [
+    `${t("label.phase")}: ${CURRENT_PHASE} | ${t("label.betaBaseline")}: ${BASELINE_MARKER} | ${t("label.currentVersion")}: ${CURRENT_APP_VERSION}`,
+    `${t("label.gateway")}: ${system.gatewayOnline ? t("enum.agentStatus.online") : t("enum.agentStatus.degraded")} | ${t("label.connectedAgents")}: ${system.connectedAgents} | ${t("label.activeIncidents")}: ${system.activeIncidents} | ${t("label.pendingApprovals")}: ${system.pendingApprovals}`,
+    `${t("label.controlCapability")}: ${t("enum.controlMode.native")} ${capabilityBundleSnapshot.data.compactGroups.find((group) => group.mode === "native")?.count ?? 0}, ${t("enum.controlMode.semi-native")} ${capabilityBundleSnapshot.data.compactGroups.find((group) => group.mode === "semi-native")?.count ?? 0}, ${t("enum.controlMode.overlay")} ${capabilityBundleSnapshot.data.compactGroups.find((group) => group.mode === "overlay")?.count ?? 0}`,
+    `${t("page.office.title")}: ${t("office.warningAgents")} ${officeSnapshot.data.summary.warning}, ${t("office.filter.recovery")} ${officeSnapshot.data.summary.recovery}, ${t("office.unresolvedIncidents")} ${officeSnapshot.data.summary.activeIncidents}`,
+    `${t("label.knownLimitations")}: ${KNOWN_LIMITATIONS.length}`,
+  ];
+
+  const report: SupportBundleReport = {
+    generatedAt: timestamp(),
+    locale,
+    baseline,
+    git,
+    environment: {
+      hostname: HOSTNAME,
+      platform: process.platform,
+      arch: process.arch,
+      nodeVersion: process.version,
+      repoRoot: ROOT_DIR,
+      databasePath: DB_PATH,
+      openclawDir: OPENCLAW_DIR,
+      paths: [
+        { label: "Repo root", path: ROOT_DIR, exists: exists(ROOT_DIR), kind: "repo" },
+        { label: "Package manifest", path: path.join(ROOT_DIR, "package.json"), exists: exists(path.join(ROOT_DIR, "package.json")), kind: "repo" },
+        { label: "Current status doc", path: path.join(ROOT_DIR, "docs", "current-status.md"), exists: exists(path.join(ROOT_DIR, "docs", "current-status.md")), kind: "repo" },
+        { label: "Release checklist doc", path: path.join(ROOT_DIR, "docs", "release-checklist.md"), exists: exists(path.join(ROOT_DIR, "docs", "release-checklist.md")), kind: "repo" },
+        { label: "Baseline summary doc", path: path.join(ROOT_DIR, "docs", "baseline-summary.md"), exists: exists(path.join(ROOT_DIR, "docs", "baseline-summary.md")), kind: "repo" },
+        { label: "Support runbook doc", path: path.join(ROOT_DIR, "docs", "support-runbook.md"), exists: exists(path.join(ROOT_DIR, "docs", "support-runbook.md")), kind: "repo" },
+        { label: "SQLite state", path: DB_PATH, exists: exists(DB_PATH), kind: "state" },
+        { label: "Repo logs", path: LOGS_DIR, exists: exists(LOGS_DIR), kind: "log" },
+        { label: "System JSONL log", path: path.join(LOGS_DIR, "system.jsonl"), exists: exists(path.join(LOGS_DIR, "system.jsonl")), kind: "log" },
+        { label: "OpenClaw root", path: OPENCLAW_DIR, exists: exists(OPENCLAW_DIR), kind: "external" },
+        { label: "OpenClaw config", path: OPENCLAW_CONFIG_PATH, exists: exists(OPENCLAW_CONFIG_PATH), kind: "config" },
+        { label: "OpenClaw approvals", path: OPENCLAW_APPROVALS_PATH, exists: exists(OPENCLAW_APPROVALS_PATH), kind: "config" },
+        { label: "OpenClaw cron jobs", path: OPENCLAW_CRON_PATH, exists: exists(OPENCLAW_CRON_PATH), kind: "config" },
+        { label: "OpenClaw logs", path: OPENCLAW_LOGS_DIR, exists: exists(OPENCLAW_LOGS_DIR), kind: "external" },
+      ],
+    },
+    supportSummary,
+    systemHealth: {
+      gatewayOnline: system.gatewayOnline,
+      connectedAgents: system.connectedAgents,
+      activeTasks: system.activeTasks,
+      queuedTasks: system.queuedTasks,
+      pendingApprovals: system.pendingApprovals,
+      activeIncidents: system.activeIncidents,
+      errors24h: system.errorCount24h,
+      safeMode: system.safeMode,
+      readOnly: system.readOnly,
+      systemPaused: system.systemPaused,
+      lastHeartbeat: system.lastHeartbeat,
+    },
+    sourceTruthSummary: sourceTruthSnapshot.data.map((entry) => ({
+      module: entry.module,
+      sourceType: entry.meta.sourceType,
+      confidence: entry.meta.confidence,
+      fallback: entry.meta.fallback,
+      updatedAt: entry.meta.updatedAt,
+    })),
+    controlSummary: {
+      native: capabilityBundleSnapshot.data.compactGroups.find((group) => group.mode === "native")?.count ?? 0,
+      semiNative: capabilityBundleSnapshot.data.compactGroups.find((group) => group.mode === "semi-native")?.count ?? 0,
+      overlay: capabilityBundleSnapshot.data.compactGroups.find((group) => group.mode === "overlay")?.count ?? 0,
+      blockedOrUnsupported: capabilityBundleSnapshot.data.blockedOrUnsupported,
+      overlayOnly: baseline.overlayOnly,
+    },
+    freshnessSummary: {
+      system: summarizeSnapshot(systemSnapshot.meta, systemSnapshot.diagnostics, locale),
+      incidents: summarizeSnapshot(incidentsSnapshot.meta, incidentsSnapshot.diagnostics, locale),
+      actions: summarizeSnapshot(actionsSnapshot.meta, actionsSnapshot.diagnostics, locale),
+      recovery: summarizeSnapshot(recoveryHistorySnapshot.meta, recoveryHistorySnapshot.diagnostics, locale),
+      sourceTruth: summarizeSnapshot(sourceTruthSnapshot.meta, sourceTruthSnapshot.diagnostics, locale),
+      capabilities: summarizeSnapshot(capabilityBundleSnapshot.meta, capabilityBundleSnapshot.diagnostics, locale),
+      endpointProbes: summarizeSnapshot(endpointProbesSnapshot.meta, endpointProbesSnapshot.diagnostics, locale),
+      office: summarizeSnapshot(officeSnapshot.meta, officeSnapshot.diagnostics, locale),
+    },
+    activeIncidents: incidentsSnapshot.data
+      .filter((incident) => incident.status !== "resolved")
+      .slice(0, 10)
+      .map((incident) => ({
+        id: incident.id,
+        title: incident.title,
+        severity: incident.severity,
+        status: incident.status,
+        owner: incident.owner,
+        updatedAt: incident.updated_at,
+      })),
+    recentActions: actionsSnapshot.data.slice(0, 12).map((entry) => ({
+      timestamp: entry.timestamp,
+      action: entry.action,
+      status: entry.status,
+      controlMode: entry.control_mode,
+      target: entry.target_label ?? entry.target_id,
+    })),
+    recentRecoveryAttempts: recoveryHistorySnapshot.data.slice(0, 12).map((entry) => ({
+      timestamp: entry.timestamp,
+      actionId: entry.action_id,
+      status: entry.status,
+      controlMode: entry.control_mode,
+      target: entry.target_label ?? entry.target_id,
+    })),
+    cacheSummary: cacheDiagnostics.slice(0, 16).map((entry) => ({
+      key: entry.key,
+      label: entry.label,
+      sourcePath: entry.sourcePath,
+      snapshotState: entry.diagnostics?.snapshotState ?? null,
+      cacheState: entry.diagnostics?.cache.cacheState ?? null,
+      stale: entry.diagnostics?.warning.stale ?? false,
+      updatedAt: entry.updatedAt,
+    })),
+    endpointSummary: endpointProbesSnapshot.data.map((entry) => ({
+      id: entry.id,
+      url: entry.url,
+      integrated: entry.integrated,
+      authRequired: entry.authRequired,
+      usable: entry.usable,
+      summary: entry.summary,
+    })),
+    relevantPathsAndRoutes: [
+      `docs/current-status.md`,
+      `docs/release-checklist.md`,
+      `docs/baseline-summary.md`,
+      `docs/backup-guide.md`,
+      `docs/restore-guide.md`,
+      `docs/support-runbook.md`,
+      `/system`,
+      `/source-truth`,
+      `/actions`,
+      `/incidents`,
+      `/recovery`,
+      `/office`,
+      `/api/reports/ops-summary/export`,
+      `/api/reports/incidents/export`,
+      `/api/reports/recovery/export`,
+      `/api/reports/actions/export`,
+      `/api/reports/capabilities/export`,
+      `/api/reports/support-bundle/export`,
+      OPENCLAW_CONFIG_PATH,
+      OPENCLAW_APPROVALS_PATH,
+      OPENCLAW_CRON_PATH,
+      OPENCLAW_LOGS_DIR,
+      DB_PATH,
+      path.join(LOGS_DIR, "system.jsonl"),
+    ],
+    knownLimitations: [...KNOWN_LIMITATIONS],
+    diagnostics: {
+      optimizedScopes: performanceDiagnostics.optimizedScopes,
+      remainingExpensiveScopes: performanceDiagnostics.remainingExpensiveScopes,
+      cacheHints: performanceDiagnostics.cacheHints,
+    },
+  };
+
+  if (format === "json") {
+    return JSON.stringify(report, null, 2);
+  }
+
+  return renderSupportBundleMarkdown(report);
 }
 
 export async function exportActionHistoryReport(
@@ -5376,6 +8115,40 @@ export async function exportIncidentReport(
   });
 
   return lines.join("\n");
+}
+
+export async function exportIncidentPackage(
+  format: "json" | "md" = "md",
+  options: { incidentId?: string; locale?: string | Locale; scope?: "single" | "active" } = {},
+) {
+  const bundle = await getIncidentPackageBundleCached(options);
+  return format === "json" ? JSON.stringify(bundle, null, 2) : renderIncidentPackageMarkdown(bundle);
+}
+
+export async function exportActiveIncidentBundle(
+  format: "json" | "md" = "md",
+  options: { locale?: string | Locale } = {},
+) {
+  return exportIncidentPackage(format, { ...options, scope: "active" });
+}
+
+export async function getIncidentHandoffSummary(
+  incidentId: string,
+  options: { locale?: string | Locale; variant?: "short" | "full" } = {},
+): Promise<IncidentHandoffSummary> {
+  const locale = normalizeLocale(options.locale ?? "en");
+  const variant = options.variant ?? "short";
+  const key = `${CACHE_PREFIX.incidentHandoff}:${locale}:${variant}:${packageKeyPart(incidentId)}`;
+  return getCachedValue(key, CACHE_WINDOWS.incidentHandoff, async () => {
+    const bundle = await getIncidentPackageBundleCached({ incidentId, locale, scope: "single" });
+    return {
+      incidentId,
+      variant,
+      locale,
+      markdown: renderIncidentHandoffMarkdown(bundle, variant),
+      generatedAt: timestamp(),
+    } satisfies IncidentHandoffSummary;
+  });
 }
 
 export async function exportRecoveryReport(
@@ -6010,7 +8783,7 @@ export async function pauseSystem() {
   );
 }
 
-export async function restartGateway() {
+export async function restartGateway(uiSource?: string) {
   const capability = getActionCapability("restart_gateway") ?? {
     controlMode: "native" as const,
     sourcePath: `${OPENCLAW_BIN} gateway restart`,
@@ -6024,6 +8797,7 @@ export async function restartGateway() {
       controlMode: capability.controlMode,
       sourcePath: capability.sourcePath,
       targetLabel: "Gateway",
+      uiSource,
     },
     async () => {
       runOpenClaw(["gateway", "restart"]);
@@ -6038,7 +8812,7 @@ export async function restartGateway() {
   );
 }
 
-export async function runDoctor() {
+export async function runDoctor(uiSource?: string) {
   const capability = getActionCapability("run_doctor") ?? {
     controlMode: "native" as const,
     sourcePath: `${OPENCLAW_BIN} doctor --non-interactive`,
@@ -6052,6 +8826,7 @@ export async function runDoctor() {
       controlMode: capability.controlMode,
       sourcePath: capability.sourcePath,
       targetLabel: "Doctor",
+      uiSource,
     },
     async () => {
       const output = runOpenClaw(["doctor", "--non-interactive"]);
@@ -6184,4 +8959,40 @@ export async function searchWorkspace(query: string) {
   });
 
   return results.slice(0, 14);
+}
+
+// --- Brainstorm agent-turn surface ---
+
+export function writeOperationalEvent(
+  source: string,
+  severity: EventLog["severity"],
+  eventType: string,
+  message: string,
+): void {
+  writeEvent(source, severity, eventType, message, null, null, null);
+}
+
+export async function executeAgentTurn(
+  agentId: string,
+  message: string,
+): Promise<{ output: string; blocked: boolean; blockingReason: string | null }> {
+  const capability = getActionCapability("send_agent_message") ?? {
+    available: false,
+    blockingReason: "Agent-turn CLI surface was not discovered.",
+  };
+  if (!capability.available) {
+    return {
+      output: "",
+      blocked: true,
+      blockingReason: capability.blockingReason ?? "CLI surface unavailable.",
+    };
+  }
+  const output = await runOpenClawAsync([
+    "agent",
+    "--agent", agentId,
+    "--message", message,
+    "--json",
+    "--timeout", "60",
+  ]);
+  return { output, blocked: false, blockingReason: null };
 }

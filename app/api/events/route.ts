@@ -1,76 +1,33 @@
-import { getLiveEvents } from "@/lib/openclaw/connector";
-
-const encoder = new TextEncoder();
-
-const templates = [
-  { source: "gateway", severity: "info", event_type: "heartbeat", message: "Gateway heartbeat confirmed.", agent: "Main Agent" },
-  { source: "scheduler", severity: "warning", event_type: "next_run_shift", message: "Scheduler window moved by 30 seconds.", agent: "Watchtower" },
-  { source: "memory", severity: "info", event_type: "index_refresh", message: "Memory index refresh completed.", agent: "Archivist" },
-] as const;
+// ---------------------------------------------------------------------------
+// LEGACY TOMBSTONE — /api/events (v1) is retired.
+//
+// This endpoint now returns 410 Gone so any remaining legacy consumers receive
+// an explicit signal rather than silently consuming stale template heartbeats.
+//
+// The live dashboard SSE path is /api/events/v2:
+//   • named event frames (metric_tick, snapshot_delta, audit_append)
+//   • snapshot diffing with monotonic seq tracking
+//   • consumed by components/dashboard/snapshot-store-provider.tsx
+//
+// The only former consumer (components/dashboard/live-activity-panel.tsx)
+// was confirmed orphan (never rendered in the main project layout) and has
+// been removed. Do not add new consumers here — use /api/events/v2.
+// ---------------------------------------------------------------------------
 
 export async function GET() {
-  let interval: ReturnType<typeof setInterval> | undefined;
-  let closed = false;
-
-  let templateIndex = 0;
-  const stream = new ReadableStream({
-    async start(controller) {
-      const emit = (payload: unknown) => {
-        if (closed) {
-          return;
-        }
-        try {
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
-        } catch {
-          closed = true;
-          if (interval) {
-            clearInterval(interval);
-          }
-        }
-      };
-
-      emit({
-        id: `stream-open-${Date.now()}`,
-        timestamp: new Date().toISOString(),
-        source: "dashboard",
-        severity: "info",
-        event_type: "stream_open",
-        message: "Live event stream connected.",
-        agent: null,
-        task_id: null,
-        incident_id: null,
-      });
-
-      const initial = await getLiveEvents();
-      initial.slice(0, 3).forEach((event) => {
-        emit(event);
-      });
-
-      interval = setInterval(() => {
-        const template = templates[templateIndex % templates.length];
-        templateIndex += 1;
-        emit({
-          id: `stream-${Date.now()}`,
-          timestamp: new Date().toISOString(),
-          task_id: null,
-          incident_id: null,
-          ...template,
-        });
-      }, 5000);
+  return new Response(
+    JSON.stringify({
+      error: "gone",
+      message:
+        "The /api/events v1 SSE endpoint is retired. Use /api/events/v2 for the live snapshot stream.",
+      successor: "/api/events/v2",
+    }),
+    {
+      status: 410,
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+      },
     },
-    cancel() {
-      closed = true;
-      if (interval) {
-        clearInterval(interval);
-      }
-    },
-  });
-
-  return new Response(stream, {
-    headers: {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache, no-transform",
-      Connection: "keep-alive",
-    },
-  });
+  );
 }

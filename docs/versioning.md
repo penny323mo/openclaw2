@@ -2,38 +2,52 @@
 
 ## Current Convention
 
-- Package/application version: `0.7.0-beta`
-- Human-readable release marker: `v0.7.0-beta`
-- Phase baseline tags:
-  - `phase-6-baseline`: last stable baseline captured before Phase 7 work began
-  - `v0.7.0-beta`: verified Phase 7 release tag
+- Package/application version: `0.14.0-beta`
+- Current documented beta baseline marker: `phase-14-beta-baseline`
+- Latest handoff: `docs/handoff-phase14.md`
+- Prior git rollback anchors still retained in the repo:
+  - `phase-6-baseline`
+  - `v0.7.0-beta`
 
 ## Practical Rules
 
-- Keep `package.json` on the current beta version for the active phase.
-- Create a git tag at the end of each verified phase.
-- Inspect the current verified release tag with `git describe --tags --always --match 'v*'`.
+- Keep `package.json` on the current verified beta version for the active phase.
+- Record the locked baseline in docs even when a clean git tag is not being created.
+- Preserve older rollback tags instead of overloading them to mean the current baseline.
+- Inspect the latest git tag with:
+  - `git describe --tags --always --match 'v*'`
 - Keep `docs/current-status.md` pointing at the latest handoff file.
 - Add a new `docs/handoff-phaseX.md` after each completed phase.
-- Record the phase summary in `docs/phase-log.md`.
+- Record the completed phase in `docs/phase-log.md`.
 
 ## Mapping Between Docs And Git
 
-- `docs/current-status.md`: active version, active phase, latest handoff
-- `docs/handoff-phase6.md`: last pre-Phase 7 feature baseline
-- `docs/handoff-phase7.md`: current feature handoff
-- `phase-6-baseline`: git rollback anchor for the last stable pre-Phase 7 state
-- `v0.7.0-beta`: git rollback anchor for the verified Phase 7 state
+- `docs/current-status.md`
+  - active version
+  - active phase
+  - active documented baseline marker
+- `docs/handoff-phase14.md`
+  - current locked beta baseline handoff
+- `phase-6-baseline`
+  - last stable pre-Phase 7 git rollback anchor
+- `v0.7.0-beta`
+  - last documented git release tag currently present
+- `phase-14-beta-baseline`
+  - current documented release marker for the locked beta baseline
 
 ## Repo Hygiene
 
-- Version source, docs, scripts, public assets, and durable configuration.
+- Version source, scripts, docs, durable configuration, and intentional release metadata.
 - Do not version generated/runtime artifacts such as:
   - `node_modules/`
   - `.next/`
-  - `data/openclaw.sqlite*`
-  - `logs/*.jsonl`
-  - `data/memory/daily/`
+  - generated `output/`
+  - transient browser chunk caches
+- Treat these as durable local state rather than source:
+  - `data/openclaw.sqlite`
+  - `data/openclaw.sqlite-wal`
+  - `data/openclaw.sqlite-shm`
+  - `logs/system.jsonl`
 
 ## Branching
 

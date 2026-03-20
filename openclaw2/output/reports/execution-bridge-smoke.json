@@ -1,0 +1,117 @@
+{
+  "runAt": "2026-03-16T00:37:53.960Z",
+  "baseUrl": "http://127.0.0.1:4360",
+  "steps": [
+    {
+      "step": "server-started",
+      "result": "ok",
+      "detail": "Isolated server started with execution bridge enabled."
+    },
+    {
+      "step": "worker-registered",
+      "result": "ok",
+      "detail": "Worker worker-980c5af7 registered."
+    },
+    {
+      "step": "worker-in-state",
+      "result": "ok",
+      "detail": "Worker appears in execution bridge state."
+    },
+    {
+      "step": "audit-registered",
+      "result": "ok",
+      "detail": "Audit trail contains worker_registered entry."
+    },
+    {
+      "step": "task-created",
+      "result": "ok",
+      "detail": "Task task-d5471bcc created and queued."
+    },
+    {
+      "step": "task-claimed",
+      "result": "ok",
+      "detail": "Worker claimed task task-d5471bcc."
+    },
+    {
+      "step": "task-state-claimed",
+      "result": "ok",
+      "detail": "Task status is claimed with execution_plane origin."
+    },
+    {
+      "step": "execution-acked",
+      "result": "ok",
+      "detail": "Execution acknowledged."
+    },
+    {
+      "step": "task-state-in-progress",
+      "result": "ok",
+      "detail": "Task status is in_progress after ack."
+    },
+    {
+      "step": "progress-reported",
+      "result": "ok",
+      "detail": "Progress reported at 50%."
+    },
+    {
+      "step": "progress-verified",
+      "result": "ok",
+      "detail": "Task execution progress reflects 50%."
+    },
+    {
+      "step": "result-submitted",
+      "result": "ok",
+      "detail": "Result result-975c7448 submitted."
+    },
+    {
+      "step": "task-submitted-for-review",
+      "result": "ok",
+      "detail": "Task entered peer review after result submission."
+    },
+    {
+      "step": "heartbeat-sent",
+      "result": "ok",
+      "detail": "Worker heartbeat accepted."
+    },
+    {
+      "step": "validator-registered",
+      "result": "ok",
+      "detail": "Validator worker worker-065e6d3a registered."
+    },
+    {
+      "step": "validation-submitted",
+      "result": "ok",
+      "detail": "Validation submitted with no issues."
+    },
+    {
+      "step": "task-peer-approved",
+      "result": "ok",
+      "detail": "Task is peer_approved after validation."
+    },
+    {
+      "step": "summary-metrics",
+      "result": "ok",
+      "detail": "Workers: 2 registered, 2 active."
+    },
+    {
+      "step": "audit-trail-complete",
+      "result": "ok",
+      "detail": "Audit trail has 8 entries covering all phases."
+    },
+    {
+      "step": "double-claim-rejected",
+      "result": "ok",
+      "detail": "Double claim correctly rejected."
+    },
+    {
+      "step": "worker-unregistered",
+      "result": "ok",
+      "detail": "Validator worker unregistered successfully."
+    },
+    {
+      "step": "control-plane-unaffected",
+      "result": "ok",
+      "detail": "Control plane tasks unaffected by execution bridge."
+    }
+  ],
+  "result": "pass"
+}

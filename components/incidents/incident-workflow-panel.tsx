@@ -5,10 +5,13 @@ import { useState, useTransition } from "react";
 import { useActionNotice } from "@/components/dashboard/action-notice-provider";
 import { useControlState } from "@/components/dashboard/control-state-provider";
 import { useI18n } from "@/components/i18n/language-provider";
+import { CopyHandoffButton } from "@/components/incidents/copy-handoff-button";
 import { ActionButton } from "@/components/shared/action-button";
+import { ActionHints } from "@/components/shared/action-hints";
 import { Badge } from "@/components/shared/badge";
 import { ControlModeBadge } from "@/components/shared/control-mode-badge";
 import { EmptyState } from "@/components/shared/empty-state";
+import { getActionMeta } from "@/lib/actions/registry";
 import { labelActionName, labelIncidentStatus } from "@/lib/i18n/labels";
 import type { ControlActionResult, Incident, IncidentNote, IncidentTimelineEvent, IncidentNoteType, RecoveryAction } from "@/lib/types/openclaw";
 
@@ -46,14 +49,13 @@ export function IncidentWorkflowPanel({
       const response = await fetch(`/api/incidents/${incident.id}/actions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
+        body: JSON.stringify({ ...body, _uiSource: `/incidents/${incident.id}` }),
       });
 
       const payload = await response.json().catch(() => null);
       if (!response.ok) {
-        const message = payload && typeof payload === "object" && "error" in payload ? String(payload.error) : "Action failed";
-        pushNotice({ title: t("actionResult.blocked"), detail: message, tone: "danger" });
-        window.alert(message);
+        const message = payload && typeof payload === "object" && "error" in payload ? String(payload.error) : t("actionResult.failed");
+        pushNotice({ title: t("actionResult.failed"), detail: message, tone: "danger" });
         return;
       }
 
@@ -80,43 +82,107 @@ export function IncidentWorkflowPanel({
             {incident.owner ? <Badge tone="info">{`${t("label.owner")}: ${incident.owner}`}</Badge> : null}
           </div>
 
-          <div className="flex flex-wrap gap-2">
-            {actions.map((action) => (
-              <div key={action.id} className="flex flex-wrap items-center gap-2">
-                <ControlModeBadge mode={action.controlMode} />
+          <div className="space-y-3 rounded-2xl border border-white/8 bg-black/20 p-4">
+            <div>
+              <p className="text-xs uppercase tracking-[0.18em] text-muted">{t("label.handoffSummary")}</p>
+              <p className="mt-2 text-sm text-soft">{t("incident.handoffFlowDescription")}</p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <CopyHandoffButton incidentId={incident.id} tone="emphasis" />
+              <CopyHandoffButton incidentId={incident.id} variant="full" />
+              <a
+                href={`/api/reports/incidents/${encodeURIComponent(incident.id)}/package?format=md`}
+                className="rounded-full border border-white/12 bg-white/5 px-4 py-2 text-xs font-semibold uppercase tracking-[0.18em] text-soft"
+              >
+                {t("incident.exportPackageMarkdown")}
+              </a>
+              <a
+                href={`/api/reports/incidents/${encodeURIComponent(incident.id)}/package?format=json`}
+                className="rounded-full border border-white/12 bg-white/5 px-4 py-2 text-xs font-semibold uppercase tracking-[0.18em] text-soft"
+              >
+                {t("incident.exportPackageJson")}
+              </a>
+              <a
+                href={logsHref}
+                className="rounded-full border border-white/12 bg-white/5 px-4 py-2 text-xs font-semibold uppercase tracking-[0.18em] text-soft"
+              >
+                {t("actions.openRelatedLogs")}
+              </a>
+              <a
+                href={`/actions?target=${encodeURIComponent(incident.related_task ?? incident.id)}`}
+                className="rounded-full border border-white/12 bg-white/5 px-4 py-2 text-xs font-semibold uppercase tracking-[0.18em] text-soft"
+              >
+                {t("incident.openRelatedActions")}
+              </a>
+              <a
+                href={`/recovery?incident=${encodeURIComponent(incident.id)}`}
+                className="rounded-full border border-white/12 bg-white/5 px-4 py-2 text-xs font-semibold uppercase tracking-[0.18em] text-soft"
+              >
+                {t("incident.openRelatedRecovery")}
+              </a>
+            </div>
+          </div>
+
+          <div className="space-y-3 rounded-2xl border border-white/8 bg-black/20 p-4">
+            <div>
+              <p className="text-xs uppercase tracking-[0.18em] text-muted">{t("section.controls")}</p>
+              <p className="mt-2 text-sm text-soft">{t("incident.controlFlowDescription")}</p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {actions.map((action) => {
+                const meta = getActionMeta(action.id);
+                return (
+                <div key={action.id} className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <ControlModeBadge mode={action.controlMode} />
+                    <ActionButton
+                      endpoint={`/api/incidents/${incident.id}/actions`}
+                      label={labelActionName(t, action.id)}
+                      body={{ action: action.id }}
+                      risk={action.risk}
+                      tone={meta?.tone ?? (action.risk === "critical" ? "danger" : "default")}
+                      actionKey={`/api/incidents/${incident.id}/actions:${incident.id}:${action.id}`}
+                      confirm={(meta?.requiresConfirmation ?? (action.risk === "high" || action.risk === "critical")) ? t("actionResult.confirmHighRisk") : undefined}
+                      sourcePath={`/incidents/${incident.id}`}
+                    />
+                  </div>
+                  {meta ? <ActionHints meta={meta} t={t} compact /> : null}
+                </div>
+                );
+              })}
+              {incident.status !== "resolved" ? (
                 <ActionButton
                   endpoint={`/api/incidents/${incident.id}/actions`}
-                  label={labelActionName(t, action.id)}
-                  body={{ action: action.id }}
-                  risk={action.risk}
-                  tone={action.risk === "critical" ? "danger" : "default"}
+                  label={t("actions.resolve")}
+                  body={{ action: "resolve" }}
+                  risk="low"
+                  actionKey={`/api/incidents/${incident.id}/actions:${incident.id}:resolve`}
+                  sourcePath={`/incidents/${incident.id}`}
                 />
-              </div>
-            ))}
-            {incident.status !== "resolved" ? (
-              <ActionButton endpoint={`/api/incidents/${incident.id}/actions`} label={t("actions.resolve")} body={{ action: "resolve" }} risk="low" />
-            ) : null}
-            {!incident.acknowledged_at && incident.status !== "resolved" ? (
-              <ActionButton endpoint={`/api/incidents/${incident.id}/actions`} label={t("actions.acknowledge")} body={{ action: "acknowledge" }} risk="low" />
-            ) : null}
-            <a
-              href={logsHref}
-              className="rounded-full border border-white/12 bg-white/5 px-4 py-2 text-xs font-semibold uppercase tracking-[0.18em] text-soft"
-            >
-              {t("actions.openRelatedLogs")}
-            </a>
-            <a
-              href={`/api/reports/incidents/export?format=md&incidentId=${encodeURIComponent(incident.id)}`}
-              className="rounded-full border border-white/12 bg-white/5 px-4 py-2 text-xs font-semibold uppercase tracking-[0.18em] text-soft"
-            >
-              {t("incident.exportMarkdown")}
-            </a>
-            <a
-              href={`/api/reports/incidents/export?format=json&incidentId=${encodeURIComponent(incident.id)}`}
-              className="rounded-full border border-white/12 bg-white/5 px-4 py-2 text-xs font-semibold uppercase tracking-[0.18em] text-soft"
-            >
-              {t("incident.exportJson")}
-            </a>
+              ) : null}
+              {!incident.acknowledged_at && incident.status !== "resolved" ? (
+                <ActionButton
+                  endpoint={`/api/incidents/${incident.id}/actions`}
+                  label={t("actions.acknowledge")}
+                  body={{ action: "acknowledge" }}
+                  risk="low"
+                  actionKey={`/api/incidents/${incident.id}/actions:${incident.id}:acknowledge`}
+                  sourcePath={`/incidents/${incident.id}`}
+                />
+              ) : null}
+              <a
+                href={`/api/reports/incidents/export?format=md&incidentId=${encodeURIComponent(incident.id)}`}
+                className="rounded-full border border-white/12 bg-white/5 px-4 py-2 text-xs font-semibold uppercase tracking-[0.18em] text-soft"
+              >
+                {t("incident.exportMarkdown")}
+              </a>
+              <a
+                href={`/api/reports/incidents/export?format=json&incidentId=${encodeURIComponent(incident.id)}`}
+                className="rounded-full border border-white/12 bg-white/5 px-4 py-2 text-xs font-semibold uppercase tracking-[0.18em] text-soft"
+              >
+                {t("incident.exportJson")}
+              </a>
+            </div>
           </div>
 
           <div className="grid gap-3 md:grid-cols-2">

@@ -1,0 +1,63 @@
+{
+  "runAt": "2026-03-16T00:38:13.516Z",
+  "baseUrl": "http://127.0.0.1:4348",
+  "steps": [
+    {
+      "step": "proposal-created",
+      "result": "ok",
+      "detail": "Proposal proposal-123aa2c9 created in draft state."
+    },
+    {
+      "step": "proposal-submitted",
+      "result": "ok",
+      "detail": "Proposal proposal-123aa2c9 entered approval queue."
+    },
+    {
+      "step": "proposal-approved",
+      "result": "ok",
+      "detail": "Proposal proposal-123aa2c9 approved."
+    },
+    {
+      "step": "proposal-converted",
+      "result": "ok",
+      "detail": "Proposal proposal-123aa2c9 converted to task task-2df215b9."
+    },
+    {
+      "step": "consultation-thread",
+      "result": "ok",
+      "detail": "Consultation consultation-5c285797 linked to task task-2df215b9."
+    },
+    {
+      "step": "peer-validation",
+      "result": "ok",
+      "detail": "Task task-2df215b9 reached human review after peer validation."
+    },
+    {
+      "step": "language-switching",
+      "result": "ok",
+      "detail": "English and zh-TW dictionaries share the same keyset and return different view labels."
+    }
+  ],
+  "finalSnapshot": {
+    "threadId": "thread-f2b1bb6d",
+    "proposalId": "proposal-123aa2c9",
+    "taskId": "task-2df215b9",
+    "workshopThreadId": "thread-0a8a9c27",
+    "consultationId": "consultation-5c285797",
+    "peerReviewStatus": "peer_approved",
+    "humanReviewTaskStatus": "ready_for_human_review"
+  },
+  "consultation": {
+    "id": "consultation-5c285797",
+    "threadId": "thread-429751b1",
+    "taskId": "task-2df215b9",
+    "initiatorAgentId": "agent-build-01",
+    "question": "Should the implementation optimize for bridge traceability or workshop readability first?",
+    "suggestions": [
+      "Start with traceability so the validator comment trail stays obvious."
+    ],
+    "decision": "Prioritize traceability first, then refine readability in the workshop thread.",
+    "createdAt": "2026-03-16T00:38:14.132Z",
+    "updatedAt": "2026-03-16T00:38:14.138Z"
+  }
+}

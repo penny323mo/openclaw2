@@ -1,0 +1,50 @@
+{
+  "runAt": "2026-03-16T00:38:40.952Z",
+  "baseUrl": "http://127.0.0.1:4344",
+  "bridgeUrl": "http://127.0.0.1:57930/dispatch",
+  "requestCount": 1,
+  "dispatch": {
+    "taskId": "task-92761cab",
+    "taskStatus": "queued",
+    "bridgeStatus": "delivered",
+    "transport": "http",
+    "lastAttemptAt": "2026-03-16T00:38:41.532Z",
+    "lastCompletedAt": "2026-03-16T00:38:41.547Z",
+    "lastDispatch": {
+      "taskId": "task-92761cab",
+      "agentId": "agent-build-01",
+      "outcome": "delivered",
+      "completedAt": "2026-03-16T00:38:41.547Z",
+      "transport": "http",
+      "requestedMode": "live",
+      "activeMode": "live",
+      "fallbackMode": null,
+      "isFallback": false,
+      "reason": null
+    }
+  },
+  "events": [
+    "Assignment dispatch requested for Bridge smoke: live dispatch assignment",
+    "Assignment dispatch acknowledged: Bridge smoke: live dispatch assignment -> Forge Worker 01"
+  ],
+  "bridgeRequest": {
+    "kind": "dispatchTaskAssignment",
+    "request": {
+      "taskId": "task-92761cab",
+      "taskTitle": "Bridge smoke: live dispatch assignment",
+      "taskPriority": "P1",
+      "requestedRole": "builder",
+      "assignedAgentId": "agent-build-01",
+      "assignedAgentName": "Forge Worker 01",
+      "providerAgentKey": "coder",
+      "requestedAt": "2026-03-16T00:38:41.532Z",
+      "attempt": 1,
+      "metadata": {
+        "taskMode": "force_assigned",
+        "taskSource": "human",
+        "workloadSource": "human",
+        "runtimeAvailability": "available"
+      }
+    }
+  }
+}

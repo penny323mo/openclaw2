@@ -37,10 +37,29 @@ export function ActionNoticeProvider({ children }: { children: React.ReactNode }
   }
 
   function pushResult(result: ControlActionResult) {
+    const isAlreadyApplied = result.status === "already_applied";
+    const detailParts = [result.message];
+    if (result.controlExplanation) {
+      detailParts.push(result.controlExplanation);
+    }
+    if (result.controlLimitation) {
+      detailParts.push(result.controlLimitation);
+    }
+    if (result.sourcePath) {
+      detailParts.push(result.sourcePath);
+    }
     pushNotice({
-      title: labelControlMode(t, result.controlMode),
-      detail: `${result.message}${result.sourcePath ? ` • ${result.sourcePath}` : ""}`,
-      tone: result.controlMode === "native" ? "success" : result.controlMode === "semi-native" ? "info" : "default",
+      title: isAlreadyApplied
+        ? t("actionResult.alreadyApplied")
+        : labelControlMode(t, result.controlMode),
+      detail: detailParts.filter(Boolean).join(" • "),
+      tone: isAlreadyApplied
+        ? "info"
+        : result.controlMode === "native"
+          ? "success"
+          : result.controlMode === "semi-native"
+            ? "info"
+            : "default",
     });
   }
 

@@ -2,6 +2,7 @@
 
 import { ActionButton } from "@/components/shared/action-button";
 import { Badge } from "@/components/shared/badge";
+import { useDashboardDisplayMode } from "@/components/dashboard/display-mode-provider";
 import { useI18n } from "@/components/i18n/language-provider";
 import type { SnapshotDiagnostics, TruthMeta } from "@/lib/types/openclaw";
 
@@ -12,11 +13,11 @@ function toneForSnapshotState(state: SnapshotDiagnostics["snapshotState"]) {
   return "default";
 }
 
-function formatAbsolute(value: string | null | undefined) {
+function formatAbsolute(value: string | null | undefined, locale: "en" | "zh-Hant") {
   if (!value) {
     return null;
   }
-  return new Date(value).toLocaleString();
+  return new Date(value).toLocaleString(locale === "zh-Hant" ? "zh-Hant" : "en");
 }
 
 function formatAge(ageMs: number | null | undefined, locale: "en" | "zh-Hant") {
@@ -43,6 +44,19 @@ function describeCacheHitState(state: SnapshotDiagnostics["cache"]["cacheState"]
   return state === "hit" ? t("ops.cacheHit") : t("ops.cacheMiss");
 }
 
+function summarizeSnapshot(diagnostics: SnapshotDiagnostics | undefined, t: (key: string) => string) {
+  if (!diagnostics) {
+    return null;
+  }
+
+  const parts = [describeCacheHitState(diagnostics.cache.cacheState, t), describeCacheOrigin(diagnostics.cache.origin, t)];
+  if (diagnostics.cache.backgroundRefresh) {
+    parts.push(t("ops.backgroundRefresh"));
+  }
+
+  return parts.join(" • ");
+}
+
 export function SnapshotStatusRail({
   meta,
   diagnostics,
@@ -59,12 +73,14 @@ export function SnapshotStatusRail({
   className?: string;
 }) {
   const { locale, t } = useI18n();
-  const updatedLabel = formatAbsolute(meta.updatedAt) ?? t("truth.updatedUnknown");
+  const { isDev } = useDashboardDisplayMode();
+  const updatedLabel = formatAbsolute(meta.updatedAt, locale) ?? t("truth.updatedUnknown");
   const ageLabel = formatAge(diagnostics?.cache.ageMs, locale);
-  const lastRefreshLabel = formatAbsolute(diagnostics?.cache.lastSuccessfulRefreshAt) ?? t("truth.updatedUnknown");
-  const staleAtLabel = formatAbsolute(diagnostics?.cache.staleAt) ?? t("truth.updatedUnknown");
-  const expiresAtLabel = formatAbsolute(diagnostics?.cache.expiresAt) ?? t("truth.updatedUnknown");
+  const lastRefreshLabel = formatAbsolute(diagnostics?.cache.lastSuccessfulRefreshAt, locale) ?? t("truth.updatedUnknown");
+  const staleAtLabel = formatAbsolute(diagnostics?.cache.staleAt, locale) ?? t("truth.updatedUnknown");
+  const expiresAtLabel = formatAbsolute(diagnostics?.cache.expiresAt, locale) ?? t("truth.updatedUnknown");
   const thresholdLabel = formatAge(diagnostics?.warning.thresholdMs, locale);
+  const snapshotSummary = summarizeSnapshot(diagnostics, t);
 
   return (
     <section className={`rounded-3xl border border-white/10 bg-white/[0.03] p-4 ${className ?? ""}`}>
@@ -74,18 +90,13 @@ export function SnapshotStatusRail({
             <Badge tone={diagnostics ? toneForSnapshotState(diagnostics.snapshotState) : "default"}>
               {diagnostics ? t(`ops.state.${diagnostics.snapshotState}`) : t("truth.updatedUnknown")}
             </Badge>
-            {diagnostics ? (
-              <Badge tone={diagnostics.cache.cacheState === "hit" ? "info" : "success"}>
-                {describeCacheHitState(diagnostics.cache.cacheState, t)}
-              </Badge>
-            ) : null}
-            {diagnostics?.cache.backgroundRefresh ? <Badge tone="warning">{t("ops.backgroundRefresh")}</Badge> : null}
-            {diagnostics ? <Badge tone="default">{describeCacheOrigin(diagnostics.cache.origin, t)}</Badge> : null}
+            {diagnostics?.warning.stale ? <Badge tone="warning">{t("ops.staleWarning")}</Badge> : null}
           </div>
+          {snapshotSummary ? <p className="text-sm text-soft">{snapshotSummary}</p> : null}
           <div className="grid gap-2 text-xs text-soft md:grid-cols-3">
-            <p>{t("label.lastUpdated")}: {updatedLabel}</p>
-            <p>{t("ops.snapshotAge")}: {ageLabel ?? t("truth.updatedUnknown")}</p>
-            <p>{t("ops.lastSuccessfulRefresh")}: {lastRefreshLabel}</p>
+            <p>{t("label.lastUpdated")}: <span suppressHydrationWarning>{updatedLabel}</span></p>
+            <p>{t("ops.snapshotAge")}: <span suppressHydrationWarning>{ageLabel ?? t("truth.updatedUnknown")}</span></p>
+            <p>{t("ops.lastSuccessfulRefresh")}: <span suppressHydrationWarning>{lastRefreshLabel}</span></p>
           </div>
           {diagnostics?.warning.stale ? (
             <div className="rounded-2xl border border-amber-400/20 bg-amber-400/10 px-3 py-2 text-sm text-warn">
@@ -107,7 +118,7 @@ export function SnapshotStatusRail({
         ) : null}
       </div>
 
-      {showDiagnostics && diagnostics ? (
+      {showDiagnostics && isDev && diagnostics ? (
         <details className="mt-4 rounded-2xl border border-white/8 bg-black/20 p-3 text-xs text-soft">
           <summary className="cursor-pointer list-none font-semibold uppercase tracking-[0.18em] text-muted">
             {t("ops.cacheDiagnostics")}
@@ -118,10 +129,10 @@ export function SnapshotStatusRail({
             <p>{t("label.snapshotSource")}: {describeCacheOrigin(diagnostics.cache.origin, t)}</p>
             <p>{t("label.backgroundRefresh")}: {diagnostics.cache.backgroundRefresh ? t("enum.yes") : t("enum.no")}</p>
             <p>{t("label.refreshable")}: {diagnostics.cache.refreshable ? t("enum.yes") : t("enum.no")}</p>
-            <p>{t("label.staleThreshold")}: {thresholdLabel ?? t("truth.updatedUnknown")}</p>
+            <p>{t("label.staleThreshold")}: <span suppressHydrationWarning>{thresholdLabel ?? t("truth.updatedUnknown")}</span></p>
             <p>{t("label.cacheKey")}: <span className="font-mono">{diagnostics.cache.cacheKey}</span></p>
-            <p>{t("label.staleAt")}: {staleAtLabel}</p>
-            <p>{t("label.expiresAt")}: {expiresAtLabel}</p>
+            <p>{t("label.staleAt")}: <span suppressHydrationWarning>{staleAtLabel}</span></p>
+            <p>{t("label.expiresAt")}: <span suppressHydrationWarning>{expiresAtLabel}</span></p>
             <p>{t("label.exactPath")}: <span className="font-mono">{meta.path}</span></p>
           </div>
         </details>

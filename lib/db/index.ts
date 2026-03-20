@@ -209,6 +209,11 @@ function createTables(database: Database.Database) {
       expires_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_connector_snapshot_expires_at ON connector_snapshot(expires_at);
+    CREATE TABLE IF NOT EXISTS operator_preference (
+      scope TEXT PRIMARY KEY,
+      payload_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
   `);
 }
 
@@ -310,6 +315,95 @@ function ensurePhaseSevenSchema(database: Database.Database) {
     UPDATE incident
     SET updated_at = COALESCE(updated_at, resolved_at, acknowledged_at, created_at)
     WHERE updated_at IS NULL OR updated_at = ''
+  `);
+}
+
+function ensurePhaseNineSchema(database: Database.Database) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS operator_preference (
+      scope TEXT PRIMARY KEY,
+      payload_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
+}
+
+function ensureBundleISchema(database: Database.Database) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS action_dedup (
+      idempotency_key TEXT PRIMARY KEY,
+      action TEXT NOT NULL,
+      target_type TEXT NOT NULL,
+      target_id TEXT NOT NULL,
+      audit_id TEXT NOT NULL,
+      result_status TEXT NOT NULL,
+      result_message TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+  `);
+}
+
+function ensurePhase16Schema(database: Database.Database) {
+  if (!columnExists(database, "task", "result")) {
+    database.exec(`ALTER TABLE task ADD COLUMN result TEXT`);
+  }
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS task_execution (
+      id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL,
+      agent_id TEXT NOT NULL,
+      attempt INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      output TEXT,
+      error TEXT,
+      dispatched_at TEXT NOT NULL,
+      completed_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_task_execution_task_id_dispatched_at
+      ON task_execution(task_id, dispatched_at DESC);
+  `);
+}
+
+function ensureTaskExecutionV21Schema(database: Database.Database) {
+  if (!columnExists(database, "task_execution", "summary")) {
+    database.exec(`ALTER TABLE task_execution ADD COLUMN summary TEXT`);
+  }
+  if (!columnExists(database, "task_execution", "outcome")) {
+    database.exec(`ALTER TABLE task_execution ADD COLUMN outcome TEXT`);
+  }
+}
+
+function ensureBrainstormSchema(database: Database.Database) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS brainstorm_session (
+      id TEXT PRIMARY KEY,
+      topic TEXT NOT NULL,
+      mode TEXT NOT NULL,
+      agent_ids TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      max_rounds INTEGER NOT NULL DEFAULT 3,
+      current_round INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      stopped_at TEXT,
+      stop_reason TEXT
+    );
+    CREATE TABLE IF NOT EXISTS brainstorm_turn (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      round INTEGER NOT NULL,
+      agent_id TEXT NOT NULL,
+      agent_name TEXT NOT NULL,
+      phase TEXT,
+      prompt TEXT NOT NULL,
+      output TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      error TEXT,
+      created_at TEXT NOT NULL,
+      completed_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_brainstorm_turn_session
+      ON brainstorm_turn(session_id, round ASC);
   `);
 }
 
@@ -481,6 +575,11 @@ export function getDb() {
   createTables(db);
   ensurePhaseFourSchema(db);
   ensurePhaseSevenSchema(db);
+  ensurePhaseNineSchema(db);
+  ensureBundleISchema(db);
+  ensurePhase16Schema(db);
+  ensureTaskExecutionV21Schema(db);
+  ensureBrainstormSchema(db);
   seedDatabase(db);
   cleanupPhaseOneSeedData(db);
   db.prepare("DELETE FROM connector_snapshot WHERE expires_at <= ?").run(new Date().toISOString());

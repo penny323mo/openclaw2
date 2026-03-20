@@ -1,0 +1,42 @@
+{
+  "name": "openclaw-operations-panel",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -k \"npm:dev:api\" \"npm:dev:web\"",
+    "dev:api": "tsx watch server/main.ts",
+    "dev:web": "vite --host 0.0.0.0",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "start": "NODE_ENV=production tsx server/main.ts",
+    "smoke": "node scripts/smoke.mjs",
+    "forum-smoke": "tsx scripts/forum-smoke.ts",
+    "governance-smoke": "tsx scripts/governance-smoke.ts",
+    "integration-smoke": "tsx scripts/integration-smoke.ts",
+    "bridge-smoke": "tsx scripts/bridge-smoke.ts",
+    "agent-loop-smoke": "tsx scripts/agent-loop-smoke.ts",
+    "execution-bridge-smoke": "tsx scripts/execution-bridge-smoke.ts",
+    "openclaw-adapter-smoke": "tsx scripts/openclaw-adapter-smoke.ts"
+  },
+  "dependencies": {
+    "@fontsource/fraunces": "^5.2.6",
+    "@fontsource/ibm-plex-mono": "^5.2.6",
+    "@fontsource/ibm-plex-sans": "^5.2.6",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.23",
+    "@types/node": "^22.13.10",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.4.1",
+    "concurrently": "^9.1.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.2"
+  }
+}
